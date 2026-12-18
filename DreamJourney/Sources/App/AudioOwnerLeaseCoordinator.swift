@@ -195,6 +195,19 @@ protocol AudioSessionDriving: AnyObject {
     func deactivate(after lease: AudioOwnerLease) throws
 }
 
+/// Only the failed operation and an OSStatus may cross the driver boundary.
+struct AudioActivationFailure: Error, Sendable {
+    enum Operation: String, Sendable { case audioCategory, audioSetActive, audioDriver }
+    let operation: Operation
+    let status: Int?
+
+    init(_ operation: Operation, _ error: Error) {
+        self.operation = operation
+        let value = error as NSError
+        status = value.domain == NSOSStatusErrorDomain ? value.code : nil
+    }
+}
+
 enum AudioSessionCoordinatorResult: Equatable, Sendable {
     case unchanged(AudioOwnerLease)
     case acquired(AudioOwnerLease)
@@ -280,6 +293,17 @@ final class AudioSessionCoordinator: @unchecked Sendable {
         priority: AudioOwnerLeasePriority,
         scope: AudioOwnerLeaseScope
     ) -> AudioSessionCoordinatorResult {
+        var failure: AudioActivationFailure?
+        return acquire(owner, priority: priority, scope: scope, failure: &failure)
+    }
+
+    func acquire(
+        _ owner: AudioOwnerLeaseOwner,
+        priority: AudioOwnerLeasePriority,
+        scope: AudioOwnerLeaseScope,
+        failure: inout AudioActivationFailure?
+    ) -> AudioSessionCoordinatorResult {
+        failure = nil
         lock.lock()
         defer { lock.unlock() }
 
@@ -329,6 +353,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
             record(successResult)
             return successResult
         } catch {
+            failure = error as? AudioActivationFailure ?? AudioActivationFailure(.audioDriver, error)
             var recoveryAttempted = false
             if let previousLease {
                 recoveryAttempted = true
@@ -501,6 +526,13 @@ enum AudioOwnerLeaseQASupport {
 private final class SystemAudioSessionDriver: AudioSessionDriving {
     func activate(for lease: AudioOwnerLease) throws {
         let session = AVAudioSession.sharedInstance()
+        do { try configure(session, for: lease) }
+        catch { throw AudioActivationFailure(.audioCategory, error) }
+        do { try session.setActive(true) }
+        catch { throw AudioActivationFailure(.audioSetActive, error) }
+    }
+
+    private func configure(_ session: AVAudioSession, for lease: AudioOwnerLease) throws {
         switch lease.route {
         case .playAndRecordVoiceChat:
             try session.setCategory(
@@ -515,7 +547,6 @@ private final class SystemAudioSessionDriver: AudioSessionDriving {
         case .spokenAudioPreview:
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         }
-        try session.setActive(true)
     }
 
     func deactivate(after _: AudioOwnerLease) throws {

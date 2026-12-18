@@ -4554,12 +4554,25 @@ struct EchoAnswer: Equatable {
     let memoryGrounding: EchoMemoryGrounding
     let fallbackReason: String?
 
+    private let hasExplicitGrounding: Bool
+
     var signalsMemoryGap: Bool {
         if memoryGrounding.outcome == .gap {
             return true
         }
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return normalized.contains("没有在记忆库里面寻找到")
+        // A grounded partial answer can mention missing evidence in a
+        // later sentence. Do not reclassify an explicit owner decision
+        // from that substring. Inferred legacy grounding still needs it.
+        if hasExplicitGrounding, memoryGrounding.outcome == .grounded,
+           memoryGrounding.handoff == .none, contextVersion == "echo-context-v4-owner",
+           provider == "deepseek", citations.contains(where: { $0.source == "ownerTruthMemoryProjection" }) {
+            return Self.containsLegacyGap(String(text.prefix { $0 != "。" }))
+        }
+        return Self.containsLegacyGap(text)
+    }
+
+    private static func containsLegacyGap(_ normalized: String) -> Bool {
+        normalized.contains("没有在记忆库里面寻找到")
             || normalized.contains("未在记忆库中找到")
             || (
                 normalized.contains("还没有从")
@@ -4586,7 +4599,9 @@ struct EchoAnswer: Equatable {
         if let object = json["memoryGrounding"] as? [String: Any],
            let memoryGrounding = EchoMemoryGrounding(json: object) {
             self.memoryGrounding = memoryGrounding
+            self.hasExplicitGrounding = true
         } else {
+            self.hasExplicitGrounding = false
             let hasMemoryCitation = citations.contains {
                 ["archive", "kbFact", "care", "ownerTruthMemoryProjection"].contains($0.source)
             }
@@ -6866,6 +6881,15 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
     static let shared = DreamJourneyBackendClient()
 
     struct BackendErrorContext: Equatable {
+        // Keep exact wire codes separate from normalized, displayable error text.
+        enum LiveThemeRejection: String {
+            case themeReviewCoverageChanged
+            case themeLateOwnerTurnUnverifiable
+        }
+        fileprivate(set) var liveThemeRejection: LiveThemeRejection?
+        // Exact structured detail.code; display normalization is not proof.
+        fileprivate(set) var liveThemeWireCode: String?
+
         let code: String?
         let operationId: String?
         let retryAfterSeconds: Int?
@@ -8794,6 +8818,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         recentTurns: [EchoConversationTurn] = [],
         productSessionID: String? = nil,
         clientTurnID: String? = nil,
+        liveOwner: LiveOwnerAnswerScope? = nil,
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
         var payload: [String: Any] = [
@@ -8820,11 +8845,82 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
            !viewerFamilyMemberID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             payload["viewerFamilyMemberID"] = viewerFamilyMemberID
         }
+        guard let liveOwner else {
+            sendEchoAnswer(payload, completion: completion)
+            return
+        }
+        guard liveOwner.lease.subjectId == userId, digitalHumanId == userId,
+              personaScope == "personal", viewerFamilyMemberID == nil else {
+            completion(.failure(ClientError.accountScopeChanged))
+            return
+        }
+        prepareLiveOwnerAnswer(scope: liveOwner, payload: payload, canRefresh: true, completion: completion)
+    }
+
+    struct LiveOwnerAnswerScope {
+        let lease: AccountLease
+        let isCurrent: () -> Bool
+    }
+
+    // A Live session can outlast the route captured when Echo opened. Recover
+    // only an expired decision, before the first POST, without changing that route.
+    private func prepareLiveOwnerAnswer(
+        scope: LiveOwnerAnswerScope, payload: [String: Any], canRefresh: Bool,
+        completion: @escaping (Result<EchoAnswer, Error>) -> Void
+    ) {
+        guard accountLeaseRuntime.validate(scope.lease, at: .request).allowed, scope.isCurrent() else {
+            completion(.failure(ClientError.accountScopeChanged))
+            return
+        }
+        let route = requestFeatureDecision(for: .echoTextInput)
+        let expired = ["capturedPolicyExpired", "expiredPolicyCache"]
+        let decision = !route.allowed && expired.contains(route.reason)
+            ? freshRequestFeatureDecision(for: .echoTextInput) : route
+        if !decision.allowed, canRefresh, decision.reason == "expiredPolicyCache" {
+            var handled = false
+            refreshOwnerTruthLiveReadPolicy { result in
+                DispatchQueue.main.async {
+                    guard !handled else { return }
+                    handled = true
+                    switch result {
+                    case .success:
+                        self.prepareLiveOwnerAnswer(scope: scope, payload: payload,
+                            canRefresh: false, completion: completion)
+                    case .failure(let error):
+                        completion(.failure(error))
+                    }
+                }
+            }
+            return
+        }
+        guard decision.accountGeneration == route.accountGeneration else {
+            completion(.failure(ClientError.accountScopeChanged))
+            return
+        }
+        guard decision.allowed else {
+            completion(.failure(ClientError.featurePolicyDenied(
+                feature: DJFeature.echoTextInput.rawValue, reason: decision.reason)))
+            return
+        }
+        if !route.allowed {
+            PrivacySafeDiagnostics.log(subsystem: "Echo", event: "liveAnswerPolicyRenewed",
+                states: ["source": canRefresh ? "currentPolicy" : "refreshedPolicy"],
+                correlations: ["turn": payload["clientTurnId"] as? String])
+        }
+        sendEchoAnswer(payload, lease: scope.lease, decision: decision, completion: completion)
+    }
+
+    private func sendEchoAnswer(
+        _ payload: [String: Any], lease: AccountLease? = nil, decision: FeatureDecision? = nil,
+        completion: @escaping (Result<EchoAnswer, Error>) -> Void
+    ) {
         requestJSON(
             path: "/echo/answers",
             method: .post,
             payload: payload,
-            authPolicy: .userRequired
+            authPolicy: .userRequired,
+            applicationLease: lease,
+            featureDecision: decision
         ) { result in
             switch result {
             case .success(let object):
@@ -18193,7 +18289,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         return candidate
     }
 
-    private static func backendErrorContext(from data: Data?, response: HTTPURLResponse?) -> BackendErrorContext? {
+    static func backendErrorContext(from data: Data?, response: HTTPURLResponse?) -> BackendErrorContext? {
         let parsed = backendErrorContext(from: data)
         guard let raw = response?.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines) else { return parsed }
         let seconds: Int?
@@ -18204,8 +18300,11 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             seconds = formatter.date(from: raw).map { max(0, Int(ceil($0.timeIntervalSinceNow))) }
         }
         guard let seconds else { return parsed }
-        return BackendErrorContext(code: parsed?.code, operationId: parsed?.operationId,
+        var context = BackendErrorContext(code: parsed?.code, operationId: parsed?.operationId,
             retryAfterSeconds: max(parsed?.retryAfterSeconds ?? 0, seconds), detail: parsed?.detail ?? "请求暂不可用，请稍后重试")
+        context.liveThemeRejection = parsed?.liveThemeRejection
+        context.liveThemeWireCode = parsed?.liveThemeWireCode
+        return context
     }
 
     private static func backendErrorContext(from data: Data?) -> BackendErrorContext? {
@@ -18222,15 +18321,24 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                     ?? normalizedBackendErrorString(detail["error"])
                     ?? code
                     ?? "后端请求失败"
-                return BackendErrorContext(
+                var context = BackendErrorContext(
                     code: code,
                     operationId: operationId,
                     retryAfterSeconds: retryAfterSeconds,
                     detail: message
                 )
+                if let raw = detail["code"] as? String {
+                    context.liveThemeRejection = .init(rawValue: raw)
+                    context.liveThemeWireCode = raw
+                }
+                return context
             }
             if let detail = normalizedBackendErrorString(object["detail"]) {
-                return BackendErrorContext(detail: detail)
+                var context = BackendErrorContext(detail: detail)
+                if object.count == 1, let raw = object["detail"] as? String {
+                    context.liveThemeRejection = .init(rawValue: raw)
+                }
+                return context
             }
             if let message = normalizedBackendErrorString(object["message"]) {
                 return BackendErrorContext(detail: message)
@@ -18406,6 +18514,10 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
         case .success(let value): decision = value
         case .failure(let error): completion(.failure(error)); return
         }
+        if OwnerTruthLiveReviewCoverageGate.isEnabled {
+            let validation = accountLeaseRuntime.validate(lease, at: .request)
+            guard validation.allowed, !validation.sessionRotated else { completion(.failure(ClientError.accountScopeChanged)); return }
+        }
         guard let vaultID = OwnerTruthVaultID(lease.vaultId) else {
             completion(.failure(ClientError.accountScopeChanged)); return
         }
@@ -18414,11 +18526,25 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
             authPolicy: .userRequired, allowsRefresh: false, allowsRecoveryRefresh: false,
             applicationLease: lease, sessionUserId: lease.subjectId, featureDecision: decision) { result in
             completion(result.flatMap { object in Result {
+                if OwnerTruthLiveReviewCoverageGate.isEnabled {
+                    let validation = self.accountLeaseRuntime.validate(lease, at: .commit)
+                    guard validation.allowed, !validation.sessionRotated,
+                          object["schemaVersion"] as? String == "owner-truth-live-theme-preview-v1",
+                          object["topicId"] as? String == theme.binding.topicId else { throw ClientError.invalidJSONResponse }
+                }
                 guard let raw = object["groupProposal"] as? [String: Any] else { throw ClientError.invalidJSONResponse }
-                let proposal = try OwnerTruthMemoryChangeSetGroupProposal(backendJSONObject: raw,
+                var proposal = try OwnerTruthMemoryChangeSetGroupProposal(backendJSONObject: raw,
                     expectedVaultID: vaultID, expectedThemeBinding: theme.binding)
                 guard Set(proposal.members.map(\.candidateID)) == Set(theme.members.map(\.candidateID)) else {
                     throw ClientError.invalidJSONResponse
+                }
+                if OwnerTruthLiveConfirmationGate.isEnabled,
+                   !OwnerTruthLiveConfirmationContract.previewMatches(proposal, theme: theme, edits: edits, rejecting: rejecting) {
+                    throw ClientError.invalidJSONResponse
+                }
+                if OwnerTruthLiveReviewCoverageGate.isEnabled {
+                    guard let material = object["ownerReviewMaterial"] as? [String: Any] else { throw ClientError.invalidJSONResponse }
+                    try proposal.bindOwnerReviewMaterial(material, proposalObject: raw, commandID: commandID, ownerID: lease.subjectId)
                 }
                 return proposal
             } })
@@ -18427,6 +18553,10 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
     func confirmOwnerTruthLiveTheme(lease: AccountLease, theme: OwnerTruthLiveTheme, commandID: String,
         edits: [String: String], rejecting: Bool, proposal: OwnerTruthMemoryChangeSetGroupProposal,
         completion: @escaping (OwnerTruthMemoryChangeSetGroupReviewTransportOutcome) -> Void) {
+        if OwnerTruthLiveReviewCoverageGate.isEnabled {
+            let validation = accountLeaseRuntime.validate(lease, at: .request)
+            guard validation.allowed, !validation.sessionRotated else { completion(.notSent(ClientError.accountScopeChanged)); return }
+        }
         let decision: FeatureDecision
         switch themeDecision(lease) {
         case .success(let value): decision = value
@@ -18436,6 +18566,19 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
               proposal.vaultID.rawValue == lease.vaultId else {
             completion(.notSent(ClientError.accountScopeChanged)); return
         }
+        if OwnerTruthLiveConfirmationGate.isEnabled,
+           !OwnerTruthLiveConfirmationContract.previewMatches(proposal, theme: theme, edits: edits, rejecting: rejecting) {
+            completion(.notSent(ClientError.invalidJSONResponse)); return
+        }
+        if OwnerTruthLiveReviewCoverageGate.isEnabled,
+           proposal.ownerReviewMaterial?.permits(commandID: commandID, rejecting: rejecting) != true {
+            completion(.notSent(ClientError.invalidJSONResponse)); return
+        }
+        // The write and its receipt need opaque identity, never the supplemental words.
+        var opaqueProposal = proposal
+        opaqueProposal.clearOwnerReviewMaterial()
+        let receiptProposal = opaqueProposal
+        let receiptBinding = OwnerTruthMemoryChangeSetGroupBinding(proposal: receiptProposal)
         let tracker = ReviewWriteTransportExposureTracker()
         requestJSON(path: "/v2/vaults/\(pathComponent(lease.vaultId))/live-memory-themes/\(theme.binding.topicId)/confirm",
             method: .post, payload: theme.payload(commandID: commandID, edits: edits, rejecting: rejecting, proposal: proposal),
@@ -18443,9 +18586,17 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
             applicationLease: lease, sessionUserId: lease.subjectId, featureDecision: decision,
             reviewWriteExposureTracker: tracker) { result in
             let typed = result.flatMap { object in Result {
-                try OwnerTruthMemoryChangeSetGroupCommitResult(backendJSONObject: object, expectedProposal: proposal)
+                let commit = try OwnerTruthMemoryChangeSetGroupCommitResult(backendJSONObject: object, expectedProposal: receiptProposal)
+                if OwnerTruthLiveConfirmationGate.isEnabled {
+                    try OwnerTruthLiveConfirmationContract.validate(commit, vaultID: lease.vaultId,
+                        commandID: commandID, binding: receiptBinding)
+                }
+                return commit
             } }
-            completion(OwnerTruthMemoryChangeSetGroupReviewTransportOutcome.classify(typed, exposure: tracker.exposure))
+            completion(OwnerTruthMemoryChangeSetGroupReviewTransportOutcome.classify(
+                typed, exposure: tracker.exposure,
+                scope: OwnerTruthLiveConfirmationGate.isEnabled ? .liveTheme : .general
+            ))
         }
     }
 }

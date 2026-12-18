@@ -2,6 +2,51 @@ import Foundation
 import CryptoKit
 import zlib
 
+enum LiveContextQuestionIdentityPolicy {
+    // Bind context updates to an explicit SDK question, including on a normal launch.
+    static let isEnabled = true
+
+    // Only explicit, unambiguous identity on this event can grant S2 ownership.
+    static func questionID(in data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any] else { return nil }
+        var ids = Set<String>()
+        for key in ["question_id", "questionId"] where root[key] != nil {
+            guard let id = root[key] as? String,
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            ids.insert(id)
+        }
+        return ids.count == 1 ? ids.first : nil
+    }
+
+    // The selected text may live in results, extra.origin_text or asr. An
+    // explicit identity anywhere in this event must agree with its envelope;
+    // malformed aliases cannot lend the envelope's identity to another text.
+    static func textBelongsToQuestion(in data: Data, questionID: String) -> Bool {
+        guard self.questionID(in: data) == questionID,
+              let object = try? JSONSerialization.jsonObject(with: data) else { return false }
+        return identitiesAgree(in: object, questionID: questionID)
+    }
+
+    static func allIDsMatch(_ data: Data, expected: String) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return identitiesAgree(in: obj, questionID: expected)
+    }
+
+    private static func identitiesAgree(in value: Any, questionID: String) -> Bool {
+        if let dictionary = value as? [String: Any] {
+            for key in ["question_id", "questionId"] where dictionary[key] != nil {
+                guard let id = dictionary[key] as? String, id == questionID else { return false }
+            }
+            return dictionary.values.allSatisfy { identitiesAgree(in: $0, questionID: questionID) }
+        }
+        if let array = value as? [Any] {
+            return array.allSatisfy { identitiesAgree(in: $0, questionID: questionID) }
+        }
+        return true
+    }
+}
+
 // S2: main-queue state only; does not own audio, capture or memory writes.
 struct LiveContextUpdateState {
     struct Request: Equatable {
@@ -22,13 +67,19 @@ struct LiveContextUpdateState {
     private(set) var disabled = false
     private(set) var fetching: Request?
     private(set) var awaitingACK: (request: Request, hash: String, deadline: TimeInterval)?
+    private(set) var questionIdentityEnabled = false
+    private(set) var questionID: String?
+    private(set) var questionEngineGeneration: UUID?
+    private(set) var questionTurnSequence: Int?
+    private var observedQuestionIDs: Set<String> = []
     private var query: String?
     private var attemptedGeneration = -1
     private var requestCount = 0
 
-    mutating func begin(operation: UUID, ticketID: String?, hash: String?) {
+    mutating func begin(operation: UUID, ticketID: String?, hash: String?, questionIdentityEnabled: Bool = false) {
         self = Self()
         self.operation = operation
+        self.questionIdentityEnabled = questionIdentityEnabled
         self.ticketID = ticketID
         self.appliedHash = hash ?? ""
         self.disabled = ticketID == nil || hash == nil
@@ -36,7 +87,38 @@ struct LiveContextUpdateState {
 
     mutating func end() { self = Self(); disabled = true }
 
-    mutating func observeASR(_ text: String, isFinal: Bool) {
+    // Ownership is admitted independently of whether this callback contains usable text.
+    mutating func observeQuestion(id: String?, engineGeneration: UUID, turnSequence: Int?) {
+        guard questionIdentityEnabled, !disabled, operation != nil,
+              let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let turnSequence, turnSequence > 0,
+              questionEngineGeneration == nil || questionEngineGeneration == engineGeneration else { return }
+        if questionID == id { return }
+        guard !observedQuestionIDs.contains(id),
+              turnSequence > (questionTurnSequence ?? 0) else { return }
+        questionID = id
+        questionEngineGeneration = engineGeneration
+        questionTurnSequence = turnSequence
+        observedQuestionIDs.insert(id)
+        generation += 1
+        fetching = nil
+        query = nil
+    }
+
+    mutating func observeASR(_ text: String, isFinal: Bool,
+                            questionID: String? = nil, engineGeneration: UUID? = nil,
+                            turnSequence: Int? = nil) {
+        if questionIdentityEnabled {
+            guard !disabled, operation != nil, isFinal,
+                  let questionID, questionID == self.questionID,
+                  let engineGeneration, engineGeneration == questionEngineGeneration,
+                  let turnSequence, turnSequence == questionTurnSequence else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Preserve the first usable final for this question, regardless of event kind.
+            guard query == nil, !trimmed.isEmpty, trimmed.count <= 512 else { return }
+            query = trimmed
+            return
+        }
         guard !disabled, operation != nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if isFinal, query == trimmed { return }
@@ -961,21 +1043,27 @@ enum DialogPCM16WaveEncoder {
     }
 }
 
-/// Selects who generates the semantic answer for a dialog session. Native Live
-/// is provider-owned and receives the bound formal-memory snapshot at session
-/// start. Backend authority is reserved for explicit one-shot/delegated flows.
+/// A session has exactly one answer authority. Personal Live with canonical
+/// capture and local playback asks the backend. Other Live routes stay provider-owned.
 enum DialogAnswerAuthority: Equatable, Sendable {
     case provider
     case dreamJourneyBackend
 }
 
-/// Keeps the production Live grounding contract in one testable value. The
-/// default path binds the complete reviewed snapshot once at session start and
-/// never submits the retired per-turn ChatRagText payload.
+/// Select the authority once at launch. Neither path sends per-turn ChatRagText.
 struct DialogLiveGroundingPlan: Equatable, Sendable {
     let usesTurnScopedKnowledgeContext: Bool
     let lifetimePolicy: DialogSessionLifetimePolicy
     let answerAuthority: DialogAnswerAuthority
+
+    static func forLive(personal: Bool, localPlayer: Bool, enabled: Bool) -> Self {
+        guard personal, localPlayer, enabled else { return .sessionSnapshot }
+        return Self(usesTurnScopedKnowledgeContext: false, lifetimePolicy: .userControlledLive,
+                    answerAuthority: .dreamJourneyBackend)
+    }
+
+    // This rollout only applies to the personal, capture-bound local player above.
+    static let retrievalFirstEnabled = true
 
     static let sessionSnapshot = DialogLiveGroundingPlan(
         usesTurnScopedKnowledgeContext: false,
@@ -1351,11 +1439,198 @@ enum DialogProviderSDKEventClassifier {
     }
 }
 
+// Local owner-turn identity for the opt-in, retrieval-first answer route.
+// It never grants S2 authority to an ID-less packet.  Only an explicit end
+// with a previously reserved, sealed owner event can produce a request.
+struct LiveSealedQuestion: Equatable, Sendable {
+    let operation: UUID
+    let engine: UUID
+    let member: String
+    let ordinal: UInt64
+    let text: String
+    let requestID: UUID
+}
+
+// The client's SayHello command creates its own SDK synthesis turn. It
+// must never take over the ASR turn or identify a provider-generated reply.
+struct LiveSubmittedSpeech {
+    private(set) var requestID: UUID?
+    private(set) var speechQuestion: String?
+    private(set) var reply: String?
+    private(set) var unresolvedCancellation = false
+
+    mutating func submit(_ id: UUID) -> Bool {
+        guard requestID == nil, !unresolvedCancellation else { return false }
+        requestID = id
+        return true
+    }
+
+    mutating func reset() {
+        // An unacknowledged command may still produce a new, valid-looking
+        // start. Never attribute it to a later submission on this engine.
+        if requestID != nil && reply == nil { unresolvedCancellation = true }
+        requestID = nil
+        speechQuestion = nil
+        reply = nil
+    }
+
+    mutating func bind(_ data: Data, ingress: UUID?, current: UUID,
+                       freshQuestion: Bool, freshReply: Bool, submittedText: String) -> Bool {
+        guard requestID == current, ingress == current, reply == nil,
+              freshQuestion, freshReply,
+              let packet = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              packet["tts_type"] as? String == "chat_tts_text",
+              let q = packet["question_id"] as? String,
+              let r = packet["reply_id"] as? String,
+              !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        // SentenceStart can omit the text. When supplied it is an additional
+        // veto, never a substitute for request and stream identity.
+        for key in ["text", "sentence"] where packet[key] != nil {
+            guard let value = packet[key] as? String else { return false }
+            let part = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !part.isEmpty && !submittedText.hasPrefix(part) { return false }
+        }
+        speechQuestion = q
+        reply = r
+        return true
+    }
+
+    func matches(_ data: Data, ingress: UUID?, current: UUID) -> Bool {
+        guard requestID == current, ingress == current, let speechQuestion, let reply,
+              let packet = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              packet["question_id"] as? String == speechQuestion,
+              packet["reply_id"] as? String == reply else { return false }
+        return packet["tts_type"] == nil || packet["tts_type"] as? String == "chat_tts_text"
+    }
+}
+
+struct LiveSealedQuestionGate {
+    private struct Window {
+        let question: String
+        let member: String
+        var interim: String?
+        var final: NativeLiveCanonicalTranscriptEvent?
+        var blocked: Block?
+    }
+    enum Block: String {
+        case overlap, badIdentity, wrongMember, missingInterim, textConflict, invalidLength
+        case missingFinal, missingSeal, badSeal
+    }
+    private(set) var lastBlock: Block?
+    private(set) var lastBlockedOrdinal: UInt64?
+
+    private mutating func reject(_ reason: Block, ordinal: UInt64) -> LiveSealedQuestion? {
+        lastBlock = reason
+        lastBlockedOrdinal = ordinal
+        return nil
+    }
+    private var window: Window?
+    private var seen = Set<String>()
+    private(set) var current: LiveSealedQuestion?
+    private var claimedRequest: UUID?
+    private var claimedPlayback: UUID?
+
+    mutating func claim(_ question: LiveSealedQuestion, playback: Bool) -> Bool {
+        guard current == question else { return false }
+        if playback {
+            guard claimedRequest == question.requestID, claimedPlayback != question.requestID else { return false }
+            claimedPlayback = question.requestID
+        } else {
+            guard claimedRequest != question.requestID else { return false }
+            claimedRequest = question.requestID
+        }
+        return true
+    }
+
+    private var lastOrdinal: UInt64 = 0
+    let operation: UUID
+    let engine: UUID
+
+    init(operation: UUID, engine: UUID) {
+        self.operation = operation
+        self.engine = engine
+    }
+
+    // Compare revisions only as a veto. Never pick a question by text.
+    private static func normalized(_ text: String) -> String {
+        // The recognizer inserts sentence marks between two spoken clauses
+        // on finalization. Never strip decimal points, signs or lexical tokens.
+        text.filter { !$0.isWhitespace && !"，。？！?!".contains($0) }
+    }
+
+    mutating func observe(_ kind: DialogProviderCanonicalIngressKind, data: Data,
+                          result: DialogProviderCanonicalIngressResult) -> LiveSealedQuestion? {
+        guard kind == .asrInfo || kind == .asrResponse || kind == .asrEnded else { return nil }
+        guard result.callbackOrdinal > lastOrdinal else { return nil }
+        lastOrdinal = result.callbackOrdinal
+        let id = LiveContextQuestionIdentityPolicy.questionID(in: data)
+        if let id, seen.contains(id), id != window?.question { return nil }
+        if let id, seen.insert(id).inserted {
+            current = nil
+            lastBlock = nil
+            lastBlockedOrdinal = nil
+            let overlap = window != nil
+            window = nil
+            guard kind != .asrEnded, let m = result.member, m.role == .owner,
+                  m.ingressOrdinal == result.callbackOrdinal,
+                  m.canonicalTurnID == [engine.uuidString.lowercased(),"owner",id].joined(separator: ":")
+            else { return nil }
+            window = Window(question: id, member: m.canonicalTurnID, blocked: overlap ? .overlap : nil)
+        }
+        guard var w = window else { return nil }
+        if kind == .asrEnded {
+            window = nil
+            if let block = w.blocked { return reject(block, ordinal: lastOrdinal) }
+            guard data.isEmpty || LiveContextQuestionIdentityPolicy.allIDsMatch(data, expected: w.question)
+            else { return reject(.badIdentity, ordinal: lastOrdinal) }
+            guard let event = w.final else { return reject(.missingFinal, ordinal: lastOrdinal) }
+            guard let seal = result.ownerSeal else { return reject(.missingSeal, ordinal: lastOrdinal) }
+            guard seal.role == .owner, seal.sealing == .observeAndSeal,
+                  seal.canonicalTurnID == w.member, seal.ingressOrdinal == event.ingressOrdinal,
+                  seal.observationID == event.observationID, seal.text == event.text,
+                  seal.finalityEvidence == .explicitFinal, seal.finality == .complete
+            else { return reject(.badSeal, ordinal: lastOrdinal) }
+            let request = LiveSealedQuestion(operation: operation, engine: engine, member: w.member,
+                                             ordinal: result.callbackOrdinal, text: event.text, requestID: UUID())
+            current = request
+            return request
+        }
+        guard LiveContextQuestionIdentityPolicy.allIDsMatch(data, expected: w.question) else {
+            window?.blocked = .badIdentity
+            return nil
+        }
+        guard let event = result.event else { return nil }
+        guard event.canonicalTurnID == w.member, event.ingressOrdinal == result.callbackOrdinal,
+              event.role == .owner else { window?.blocked = .wrongMember; return nil }
+        switch event.finalityEvidence {
+        case .explicitInterim:
+            if w.final == nil { w.interim = event.text }
+        case .explicitFinal:
+            if let existing = w.final {
+                if existing.text != event.text { w.blocked = .textConflict }
+            } else if id == nil {
+                // Split SDK stream. Refuse a lone late final or a different
+                // sentence after another question was opened.
+                let stem = Self.normalized(w.interim ?? "")
+                if stem.isEmpty { w.blocked = .missingInterim }
+                else if stem != Self.normalized(event.text) { w.blocked = .textConflict }
+            }
+            if event.text.isEmpty || event.text.count > 512 { w.blocked = .invalidLength }
+            w.final = event
+        default: break
+        }
+        window = w
+        return nil
+    }
+}
+
 struct DialogProviderCanonicalIngressResult: Equatable, Sendable {
     let callbackOrdinal: UInt64
     let metadata: DialogProviderEventMetadata
     let member: NativeLiveCanonicalTranscriptMember?
     let event: NativeLiveCanonicalTranscriptEvent?
+    var ownerSeal: NativeLiveCanonicalTranscriptEvent? = nil
 }
 
 struct DialogCanonicalTranscriptDeliveryBinding {
@@ -1699,7 +1974,8 @@ final class DialogProviderCanonicalIngressRouter {
             callbackOrdinal: callbackOrdinal,
             metadata: metadata,
             member: member,
-            event: event
+            event: event,
+            ownerSeal: kind == .asrEnded ? boundaryPacket?.1 : nil
         )
     }
 
@@ -1910,11 +2186,42 @@ struct DialogProviderPCMDrainVerifier {
         return result
     }
 
+    // For a submitted Live reply the server synthesis terminal can overtake
+    // the decoder while earlier audio is still playing. Only extend the same
+    // in-flight stream. Every added sample must match the actual player output.
+    private var decoderTailBlocked = false
+
+    mutating func observeSpeechStart(question: String?, reply: String?,
+                                      boundQuestion: String, boundReply: String) {
+        if question != boundQuestion || reply != boundReply { decoderTailBlocked = true }
+    }
+
+    mutating func decodedDelegated(_ data: Data, replyID: String, generation: UUID) {
+        guard synthesisEnded else {
+            decoded(data, replyID: replyID, generation: generation)
+            return
+        }
+        guard bind(replyID: replyID, generation: generation) else { return }
+        guard !data.isEmpty, let samples = Self.audibleSamples(data) else {
+            invalid = true; return
+        }
+        // Decoder padding never counts as post-playback silence.
+        guard !samples.isEmpty else { return }
+        guard !decoderTailBlocked, playedSamples > 0, playedSamples < decodedSamples else {
+            invalid = true; return
+        }
+        appendDecoded(samples)
+    }
+
     mutating func decoded(_ data: Data, replyID: String?, generation: UUID) {
         guard bind(replyID: replyID, generation: generation) else { return }
         guard !synthesisEnded, let samples = Self.audibleSamples(data) else {
             invalid = true; return
         }
+        appendDecoded(samples)
+    }
+
+    private mutating func appendDecoded(_ samples: Data) {
         decodedSamples += samples.count / 2
         if decodedSamples > Self.maximumSamples { invalid = true; return }
         decodedHash.update(data: samples)
@@ -2601,6 +2908,9 @@ protocol DialogEngineDelegate: AnyObject {
     func onDialogStarted()
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample)
     func onASRResult(text: String, isFinal: Bool)
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion)
+    func onUnverifiedLiveQuestion()
+    func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?)
     func onTTSStarted(text: String)
     func onTTSPlaybackStarted()
     func onDelegatedPlaybackProgress(_ progress: DialogEngineDelegatedPlaybackProgress)
@@ -2615,6 +2925,9 @@ protocol DialogEngineDelegate: AnyObject {
 }
 
 extension DialogEngineDelegate {
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion) {}
+    func onUnverifiedLiveQuestion() {}
+    func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?) {}
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample) {}
     func onTTSPlaybackStarted() {}
     func onDelegatedPlaybackProgress(_ progress: DialogEngineDelegatedPlaybackProgress) {}
@@ -2875,7 +3188,10 @@ final class DialogEngineManager: NSObject {
     }
 
     @discardableResult
-    func observeLiveContextASR(_ text: String, isFinal: Bool) {}
+    func observeLiveContextASR(_ text: String, isFinal: Bool, questionID: String? = nil, engineGeneration: UUID? = nil, turnSequence: Int? = nil, operationID: UUID? = nil) {}
+    var isRetrievalFirstLive: Bool { false }
+    func isCurrentSealedQuestion(_ q: LiveSealedQuestion) -> Bool { false }
+    func claimSealedQuestion(_ q: LiveSealedQuestion, playback: Bool) -> Bool { false }
     func updateLiveContextAfterPlayback() {}
 
     func submitLiveFarewell(_ content: String, bindingHandle: DialogEngineBindingHandle?,
@@ -2888,6 +3204,7 @@ final class DialogEngineManager: NSObject {
     @discardableResult
     func submitLiveAnswerText(
         _ content: String,
+        question: LiveSealedQuestion? = nil,
         traceID: String?,
         source: String
     ) -> Bool {
@@ -3508,6 +3825,9 @@ protocol DialogEngineDelegate: AnyObject {
     func onDialogStarted()
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample)
     func onASRResult(text: String, isFinal: Bool)
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion)
+    func onUnverifiedLiveQuestion()
+    func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?)
     func onTTSStarted(text: String)
     func onTTSPlaybackStarted()
     func onDelegatedPlaybackProgress(_ progress: DialogEngineDelegatedPlaybackProgress)
@@ -3522,6 +3842,9 @@ protocol DialogEngineDelegate: AnyObject {
 }
 
 extension DialogEngineDelegate {
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion) {}
+    func onUnverifiedLiveQuestion() {}
+    func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?) {}
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample) {}
     func onTTSPlaybackStarted() {}
     func onDelegatedPlaybackProgress(_ progress: DialogEngineDelegatedPlaybackProgress) {}
@@ -3571,6 +3894,10 @@ private struct DialogLiveFarewellRequest {
     let completion: () -> Void
     var replyID: String?
     var observedAudio = false
+    // PCM callbacks have no reply ID. After a different utterance starts the
+    // remaining samples cannot safely be attributed to this farewell.
+    var streamChanged = false
+    var receivedDecoderData = false
     var pcm = DialogProviderPCMDrainVerifier()
     var player = DialogProviderReplyPlaybackState()
 }
@@ -3583,6 +3910,8 @@ private struct DialogEngineFrozenProviderMessage {
     let metadata: DialogProviderEventMetadata
     let canonicalOwnerDeliveredAtIngress: Bool
     let canonicalAssistantDeliveredAtIngress: Bool
+    var sealedQuestion: LiveSealedQuestion? = nil
+    var sealBlock: LiveSealedQuestionGate.Block? = nil
 }
 
 private struct DialogEngineRawCanonicalIngressBinding {
@@ -3648,6 +3977,10 @@ final class DialogEngineManager: NSObject {
     private var pendingTextReplyPlayback: DialogEngineTextReplyPlayback?
     private var liveFarewellRequest: DialogLiveFarewellRequest?
     private var observedLiveReplyIDs = Set<String>()
+    private var observedSpeechQuestionIDs = Set<String>()
+    private var submittedSpeech = LiveSubmittedSpeech()
+    private var speechIngressID: UUID?  // providerCanonicalMemoryIngressLock
+    private var greetingAwaitingStream = false
     // Read/write only under providerCanonicalMemoryIngressLock.
     private var farewellIngressScope: (generation: UUID, excludedReplyIDs: Set<String>)?
     private var textReplyPlaybackFallbackWorkItem: DispatchWorkItem?
@@ -3667,6 +4000,21 @@ final class DialogEngineManager: NSObject {
     private var runtimeFormalMemorySnapshot: [String: Any]?
     private var runtimeContextUpdateTicketID: String?
     private var liveContextUpdates = LiveContextUpdateState()
+    // Provider acceptance is distinct from audible playback. This binding only
+    // prevents an accepted reply's own ASR resend from interrupting itself.
+    private var liveContextAcceptedTTSIdentity: (
+        operation: UUID, engineGeneration: UUID, questionID: String, replyID: String
+    )?
+    #if LIVE_MANAGER_CONTROLLED_SDK
+    private var liveContextQuestionIdentityTestOverride: Bool?
+    #endif
+    private var liveContextQuestionIdentityEnabled: Bool {
+        #if LIVE_MANAGER_CONTROLLED_SDK
+        return liveContextQuestionIdentityTestOverride ?? LiveContextQuestionIdentityPolicy.isEnabled
+        #else
+        return LiveContextQuestionIdentityPolicy.isEnabled
+        #endif
+    }
     private var liveContextReadControl: LiveContextReadControl?
     private var liveContextClient = DreamJourneyBackendClient.shared
     private var runtimeProviderRoleText: String?
@@ -4052,10 +4400,20 @@ final class DialogEngineManager: NSObject {
         return true
     }
 
-    func observeLiveContextASR(_ text: String, isFinal: Bool) {
+    func observeLiveContextASR(_ text: String, isFinal: Bool,
+                               questionID: String? = nil, engineGeneration: UUID? = nil,
+                               turnSequence: Int? = nil, operationID: UUID? = nil) {
         guard isProviderOwnedLive, isDialogActive, !isEnding else { return }
+        if liveContextUpdates.questionIdentityEnabled {
+            guard let operationID, operationID == activeDialogOperationId,
+                  let engineGeneration, engineGeneration == engineCallbackGeneration,
+                  let questionID, questionID == liveContextUpdates.questionID,
+                  engineGeneration == liveContextUpdates.questionEngineGeneration,
+                  turnSequence == liveContextUpdates.questionTurnSequence else { return }
+        }
         let before = liveContextUpdates.fetching?.id
-        liveContextUpdates.observeASR(text, isFinal: isFinal)
+        liveContextUpdates.observeASR(text, isFinal: isFinal, questionID: questionID,
+                                     engineGeneration: engineGeneration, turnSequence: turnSequence)
         if before != liveContextUpdates.fetching?.id {
             liveContextReadControl?.cancel()
             liveContextReadControl = nil
@@ -4115,6 +4473,9 @@ final class DialogEngineManager: NSObject {
     }
 
     #if LIVE_MANAGER_CONTROLLED_SDK
+    func setLiveContextQuestionIdentityForTesting(_ enabled: Bool?) {
+        liveContextQuestionIdentityTestOverride = enabled
+    }
     func setLiveContextClientForTesting(_ client: DreamJourneyBackendClient?) {
         liveContextClient = client ?? .shared
     }
@@ -4122,6 +4483,7 @@ final class DialogEngineManager: NSObject {
     #endif
 
     private func resetLiveContextUpdates() {
+        liveContextAcceptedTTSIdentity = nil
         liveContextReadControl?.cancel()
         liveContextReadControl = nil
         liveContextUpdates.end()
@@ -4307,7 +4669,8 @@ final class DialogEngineManager: NSObject {
         activeDialogBindingHandle = bindingHandle
         activeDialogOperationId = dialogOperationId
         resetLiveContextUpdates()
-        liveContextUpdates.begin(operation: dialogOperationId, ticketID: runtimeContextUpdateTicketID, hash: runtimeProviderContextHash)
+        liveContextUpdates.begin(operation: dialogOperationId, ticketID: runtimeContextUpdateTicketID, hash: runtimeProviderContextHash,
+                                 questionIdentityEnabled: liveContextQuestionIdentityEnabled)
         pendingVoiceLaunchID = voiceLaunchID
         voiceLaunchControl.begin(
             operationID: dialogOperationId,
@@ -4635,11 +4998,11 @@ final class DialogEngineManager: NSObject {
         return true
     }
 
-    private func completeLiveFarewell(reason: String) {
+    private func completeLiveFarewell(reason: String, eventCode: Int) {
         guard let request = liveFarewellRequest else { return }
         liveFarewellRequest = nil
         isAISpeaking = false
-        recordNativeLiveDiagnostic(event: "liveFarewellTerminal", replyID: request.replyID, reason: reason)
+        recordNativeLiveDiagnostic(event: "liveFarewellTerminal", eventCode: eventCode, replyID: request.replyID, reason: reason)
         // Keep the ingress exclusion until stop closes the binding. The caller
         // owns its existing 20-second budget and the durable close operation.
         guard isCurrentProviderCallbackContext(request.context,
@@ -4654,34 +5017,51 @@ final class DialogEngineManager: NSObject {
         let metadata = frozen.metadata
         let generation = request.context.engineGeneration
         guard generation == frozen.engineGeneration else { return true }
-        var drained = false
+        var pcmDrained = false
+        var playerFinished = false
         switch type {
         case SEEventTTSSentenceStart:
             guard metadata.ttsType == "chat_tts_text", let id = metadata.replyID,
                   !request.excludedReplyIDs.contains(id),
-                  request.replyID == nil || request.replyID == id else { return true }
+                  request.replyID == nil || request.replyID == id else {
+                if request.replyID != nil {
+                    request.streamChanged = true
+                    liveFarewellRequest = request
+                }
+                return true
+            }
             request.replyID = id
             isAISpeaking = true
         case SEEventTTSEnded:
-            guard let id = request.replyID, metadata.replyID == id else { return true }
+            guard let id = request.replyID, metadata.replyID == id,
+                  !request.pcm.synthesisEnded else { return true }
             request.pcm.synthesized(replyID: id, generation: generation)
-            drained = request.player.receive(.synthesisEnded, replyID: id,
-                generation: generation) == .drained && request.observedAudio
+            playerFinished = request.player.receive(.synthesisEnded, replyID: id,
+                generation: generation) == .drained
         case SEDecoderAudioData:
-            if request.replyID != nil, DialogPCM16WaveEncoder.containsAudibleSamples(data) {
-                request.observedAudio = true
+            guard let id = request.replyID, !request.streamChanged else { return true }
+            request.receivedDecoderData = true
+            // As with delegated replies, synthesis may finish ahead of the decoder.
+            // Only extend an in-flight stream, and require the player to match it.
+            let before = request.pcm.decodedSamples
+            let wasInvalid = request.pcm.invalid
+            request.pcm.decodedDelegated(data, replyID: id, generation: generation)
+            if !wasInvalid && (request.pcm.invalid || (request.pcm.synthesisEnded && request.pcm.decodedSamples > before)) {
+                recordNativeLiveDiagnostic(event: "liveFarewellDecoder", eventCode: Int(type.rawValue),
+                    callbackOrdinal: frozen.callbackOrdinal, replyID: id,
+                    reason: request.pcm.invalid ? "invalid" : "decoderTail")
             }
-            request.pcm.decoded(data, replyID: request.replyID, generation: generation)
         case SEPlayerAudioData:
-            if request.replyID != nil, DialogPCM16WaveEncoder.containsAudibleSamples(data) {
+            guard let id = request.replyID, !request.streamChanged else { return true }
+            if DialogPCM16WaveEncoder.containsAudibleSamples(data) {
                 request.observedAudio = true
             }
-            drained = request.pcm.played(data, replyID: request.replyID, generation: generation)
+            pcmDrained = request.pcm.played(data, replyID: id, generation: generation)
         case SEPlayerStartPlayAudio:
             _ = request.player.receive(.playerStarted, replyID: request.replyID, generation: generation)
         case SEPlayerFinishPlayAudio:
-            drained = request.player.receive(.playerFinished, replyID: request.replyID,
-                generation: generation) == .drained && request.observedAudio
+            playerFinished = request.player.receive(.playerFinished, replyID: request.replyID,
+                generation: generation) == .drained
         case SEEventTTSSentenceEnd, SEEventTTSResponse, SEEventChatResponse, SEEventChatEnded,
              SEEventASRInfo, SEEventASRResponse, SEEventASREnded, SEEventChatTextQueryConfirmed:
             // Owner ingress was already durably observed before this UI queue;
@@ -4689,13 +5069,18 @@ final class DialogEngineManager: NSObject {
             break
         case SEEngineError, SEEngineStop, SEEventConnectionFailed, SEEventConnectionFinished,
              SEEventSessionFailed, SEEventSessionFinished, SEEventSessionCanceled:
-            completeLiveFarewell(reason: "providerUnavailable")
+            completeLiveFarewell(reason: "providerUnavailable", eventCode: Int(type.rawValue))
             return true
         default:
             return false
         }
         liveFarewellRequest = request
-        if drained && !request.pcm.invalid { completeLiveFarewell(reason: "playbackDrained") }
+        // Player-only SDKs report no decoder samples. Once decoder callbacks
+        // exist, a player end notification must never bypass the PCM proof.
+        let drained = request.receivedDecoderData ? pcmDrained : playerFinished
+        if drained && request.observedAudio && !request.streamChanged && !request.pcm.invalid {
+            completeLiveFarewell(reason: "playbackDrained", eventCode: Int(type.rawValue))
+        }
         return true
     }
 
@@ -4756,6 +5141,7 @@ final class DialogEngineManager: NSObject {
     @discardableResult
     func submitLiveAnswerText(
         _ content: String,
+        question: LiveSealedQuestion? = nil,
         traceID: String?,
         source: String
     ) -> Bool {
@@ -4778,7 +5164,21 @@ final class DialogEngineManager: NSObject {
             return false
         }
 
+        if isRetrievalFirstLive {
+            guard let question, !greetingAwaitingStream, submittedSpeech.requestID == nil,
+                  !submittedSpeech.unresolvedCancellation,
+                  claimSealedQuestion(question, playback: true) else { return false }
+            providerPCMDrain.reset()
+        } else if question != nil { return false }
         resetDelegatedClientPlaybackState()
+        if let question {
+            guard submittedSpeech.submit(question.requestID) else { return false }
+            providerCanonicalMemoryIngressLock.lock()
+            speechIngressID = question.requestID
+            providerCanonicalMemoryIngressLock.unlock()
+        }
+        submittedQuestion = question
+        submittedGroundedText = question == nil ? nil : normalized
         delegatedClientPlaybackState.submit()
         isDelegatedClientTTSSubmissionPending = true
 
@@ -4787,8 +5187,7 @@ final class DialogEngineManager: NSObject {
         // be swallowed while the provider-owned answer stream is finishing.
         let result = engine.send(SEDirectiveEventSayHello, data: payload)
         guard result == SENoError else {
-            isDelegatedClientTTSSubmissionPending = false
-            delegatedClientPlaybackState.reset()
+            resetDelegatedClientPlaybackState()
             DDLogError("[DialogEngine] delegated Live answer rejected: \(result.rawValue)")
             return false
         }
@@ -4826,6 +5225,14 @@ final class DialogEngineManager: NSObject {
     }
 
     private func resetDelegatedClientPlaybackState() {
+        if submittedSpeech.requestID != nil {
+            providerCanonicalMemoryIngressLock.lock()
+            speechIngressID = nil
+            providerCanonicalMemoryIngressLock.unlock()
+            submittedSpeech.reset()
+        }
+        submittedGroundedText = nil
+        submittedQuestion = nil
         delegatedClientPCMPlayer.stop()
         delegatedClientPlaybackReplyID = nil
         isDelegatedClientTTSSubmissionPending = false
@@ -5321,7 +5728,7 @@ final class DialogEngineManager: NSObject {
         engine.setStringParam(SE_RECORDER_TYPE_RECORDER, forKey: SE_PARAMS_KEY_RECORDER_TYPE_STRING)
 
         // Observe the existing recorder only; no second recorder or audio-session change.
-        engine.setBoolParam(isProviderOwnedLive, forKey: SE_PARAMS_KEY_DIALOG_ENABLE_RECORDER_AUDIO_CALLBACK_BOOL)
+        engine.setBoolParam(isProviderOwnedLive || isRetrievalFirstLive, forKey: SE_PARAMS_KEY_DIALOG_ENABLE_RECORDER_AUDIO_CALLBACK_BOOL)
 
         // AEC 回声消除
         engine.setBoolParam(config.enableAEC, forKey: SE_PARAMS_KEY_ENABLE_AEC_BOOL)
@@ -5342,7 +5749,7 @@ final class DialogEngineManager: NSObject {
             forKey: SE_PARAMS_KEY_DIALOG_ENABLE_PLAYER_AUDIO_CALLBACK_BOOL
         )
         engine.setBoolParam(
-            audiblePlaybackPolicy.decoderObservationEnabled,
+            audiblePlaybackPolicy.decoderObservationEnabled || (config.enablePlayer && isRetrievalFirstLive),
             forKey: SE_PARAMS_KEY_DIALOG_ENABLE_DECODER_AUDIO_CALLBACK_BOOL
         )
         engine.setBoolParam(
@@ -5433,7 +5840,8 @@ final class DialogEngineManager: NSObject {
         }
         var livePromptHash: String?
         var expectedProviderRoleText: String?
-        let providerOwnedLive = answerAuthority == .provider
+        // The signed StartSession role is also mandatory for delegated Live.
+        let providerOwnedLive = (answerAuthority == .provider || isRetrievalFirstLive)
             && sessionLifetimePolicy == .userControlledLive
         if providerOwnedLive || !config.systemPrompt.isEmpty {
             guard !providerOwnedLive || runtimeProviderRoleText?.isEmpty == false else {
@@ -5535,7 +5943,7 @@ final class DialogEngineManager: NSObject {
             operationID: dialogOperationId,
             preflight: { voiceLaunchStillValid(dialogOperationId) },
             installIngress: {
-                if isProviderOwnedLive,
+                if isProviderOwnedLive || isRetrievalFirstLive,
                    let engineGeneration = engineCallbackGeneration,
                    let delegate {
                     installRawCanonicalIngressBinding(
@@ -5731,6 +6139,49 @@ final class DialogEngineManager: NSObject {
         )
     }
 
+    // The update ticket is the existing capability for this owner's current
+    // context path. Never apply this fence to an unbound/native-only session.
+    // Receipt validity is tied to SDK ingress, even when the UI queue is behind.
+    private var sealedQuestionGate: LiveSealedQuestionGate?  // providerCanonicalMemoryIngressLock
+    private var submittedGroundedText: String?
+    private var submittedQuestion: LiveSealedQuestion?
+    var isRetrievalFirstLive: Bool {
+        answerAuthority == .dreamJourneyBackend && sessionLifetimePolicy == .userControlledLive
+            && !usesTurnScopedKnowledgeContext && DialogLiveGroundingPlan.retrievalFirstEnabled
+    }
+
+    func isCurrentSealedQuestion(_ q: LiveSealedQuestion) -> Bool {
+        guard isRetrievalFirstLive, isDialogActive, !isEnding,
+              q.operation == activeDialogOperationId, q.operation == providerSessionOperationId,
+              q.engine == engineCallbackGeneration,
+              let context = currentProviderCallbackContext(),
+              isCurrentProviderCallbackContext(context, checkpoint: .runtime) else { return false }
+        providerCanonicalMemoryIngressLock.lock()
+        defer { providerCanonicalMemoryIngressLock.unlock() }
+        return sealedQuestionGate?.current == q
+    }
+
+    func claimSealedQuestion(_ q: LiveSealedQuestion, playback: Bool) -> Bool {
+        guard isCurrentSealedQuestion(q) else { return false }
+        providerCanonicalMemoryIngressLock.lock()
+        defer { providerCanonicalMemoryIngressLock.unlock() }
+        return sealedQuestionGate?.claim(q, playback: playback) == true
+    }
+
+    private func protectsLiveContextQuestionCorrelation(
+        _ context: DialogEngineProviderCallbackContext
+    ) -> Bool {
+        guard isProviderOwnedLive, isDialogActive, !isEnding,
+              liveContextUpdates.questionIdentityEnabled, !liveContextUpdates.disabled,
+              liveContextUpdates.operation == context.dialogOperationId,
+              liveContextUpdates.questionID != nil,
+              liveContextUpdates.questionEngineGeneration == context.engineGeneration,
+              let ticketID = liveContextUpdates.ticketID, !ticketID.isEmpty,
+              ticketID == runtimeContextUpdateTicketID,
+              isCurrentProviderCallbackContext(context, checkpoint: .runtime) else { return false }
+        return true
+    }
+
     @discardableResult
     private func observeProviderQuestionEvent(
         _ data: Data,
@@ -5739,10 +6190,24 @@ final class DialogEngineManager: NSObject {
     ) -> DialogProviderEventMetadata {
         let metadata = DialogProviderEventMetadata(data: data)
         let previousQuestionID = providerTurnCorrelation.currentQuestionID
-        let turnSequence = providerTurnCorrelation.observeQuestion(
+        let blocksUnboundIdentity = protectsLiveContextQuestionCorrelation(callbackContext)
+            && LiveContextQuestionIdentityPolicy.questionID(in: data) == nil
+            && metadata.questionID != nil
+        let turnSequence = blocksUnboundIdentity ? nil : providerTurnCorrelation.observeQuestion(
             id: metadata.questionID,
             generation: callbackContext.engineGeneration
         )
+        if isProviderOwnedLive, liveContextUpdates.questionIdentityEnabled,
+           let questionID = LiveContextQuestionIdentityPolicy.questionID(in: data),
+           questionID == metadata.questionID, let turnSequence {
+            let before = liveContextUpdates.fetching?.id
+            liveContextUpdates.observeQuestion(id: questionID,
+                engineGeneration: callbackContext.engineGeneration, turnSequence: turnSequence)
+            if before != liveContextUpdates.fetching?.id {
+                liveContextReadControl?.cancel()
+                liveContextReadControl = nil
+            }
+        }
         if previousQuestionID != providerTurnCorrelation.currentQuestionID {
             providerReplyPlaybackState.reset()
         providerPCMDrain.reset()
@@ -5774,11 +6239,42 @@ final class DialogEngineManager: NSObject {
         return metadata
     }
 
+    private func deliverLiveContextASR(_ text: String, isFinal: Bool,
+                                       metadata: DialogProviderEventMetadata, data: Data,
+                                       context: DialogEngineProviderCallbackContext) {
+        guard liveContextUpdates.questionIdentityEnabled,
+              let explicitID = LiveContextQuestionIdentityPolicy.questionID(in: data),
+              explicitID == metadata.questionID,
+              explicitID == liveContextUpdates.questionID,
+              context.engineGeneration == liveContextUpdates.questionEngineGeneration,
+              let sequence = liveContextUpdates.questionTurnSequence,
+              LiveContextQuestionIdentityPolicy.textBelongsToQuestion(in: data, questionID: explicitID)
+        else { return }
+        // This identity was already formally admitted for S2. A malformed
+        // event may move the shared UI correlator without granting S2 a turn.
+        deliverProviderCallback(context) { _, delegate in
+            delegate.onLiveContextASR(text: text, isFinal: isFinal,
+                questionID: explicitID, engineGeneration: context.engineGeneration,
+                operationID: context.dialogOperationId, turnSequence: sequence)
+        }
+    }
+
     private func interruptForNewProviderQuestionIfNeeded(
         metadata: DialogProviderEventMetadata,
         recognizedText: String?,
+        data: Data,
         callbackContext: DialogEngineProviderCallbackContext
     ) {
+        if protectsLiveContextQuestionCorrelation(callbackContext) {
+            guard LiveContextQuestionIdentityPolicy.questionID(in: data) != nil else { return }
+            if let accepted = liveContextAcceptedTTSIdentity,
+               accepted.operation == callbackContext.dialogOperationId,
+               accepted.engineGeneration == callbackContext.engineGeneration,
+               accepted.questionID == metadata.questionID,
+               accepted.questionID == liveContextUpdates.questionID,
+               accepted.questionID == providerTurnCorrelation.currentQuestionID,
+               accepted.replyID == providerTurnCorrelation.currentReplyID { return }
+        }
         guard isAISpeaking,
               sessionLifetimePolicy == .userControlledLive else { return }
         let hasRecognizedSpeech = recognizedText?
@@ -6135,6 +6631,11 @@ extension DialogEngineManager {
             if type == SERecorderAudioData { return }
             // Player PCM still follows the original drain/verification path below.
         }
+        // Snapshot before queueing. A callback already waiting on main
+        // when submitLiveAnswerText runs cannot acknowledge that command.
+        providerCanonicalMemoryIngressLock.lock()
+        let speechRequest = speechIngressID
+        providerCanonicalMemoryIngressLock.unlock()
         let frozen = freezeProviderMessageAtIngress(
             type: type,
             data: data,
@@ -6149,7 +6650,7 @@ extension DialogEngineManager {
             defer { self.controlledCallbackDrainForTesting -= 1 }
             #endif
             if let frozen {
-                self.handleProviderMessage(frozen)
+                self.handleProviderMessage(frozen, speechRequest: speechRequest)
             } else {
                 self.handleProviderMessage(
                     DialogEngineFrozenProviderMessage(
@@ -6160,7 +6661,7 @@ extension DialogEngineManager {
                         metadata: DialogProviderEventMetadata(data: data),
                         canonicalOwnerDeliveredAtIngress: false,
                         canonicalAssistantDeliveredAtIngress: false
-                    )
+                    ), speechRequest: speechRequest
                 )
             }
         }
@@ -6178,6 +6679,13 @@ extension DialogEngineManager {
             providerCanonicalMemoryIngressLock.unlock()
             return nil
         }
+        // Only accepted backend answers enter the assistant ledger in this mode.
+        // Never capture the audio provider's speculative chat stream.
+        if sealedQuestionGate != nil,
+           case .assistant = canonicalMemoryEventKind(rawEventCode: Int(type.rawValue)) {
+            providerCanonicalMemoryIngressLock.unlock()
+            return nil
+        }
         let frozenMemory = freezeCanonicalMemoryPacket(
             rawEventCode: Int(type.rawValue),
             data: data,
@@ -6186,6 +6694,15 @@ extension DialogEngineManager {
             assistantState: &providerCanonicalAssistantIngressState,
             router: rawCanonicalIngressRouter
         )
+        var question: LiveSealedQuestion?
+        var block: LiveSealedQuestionGate.Block?
+        if let result = frozenMemory.result, sealedQuestionGate?.engine == engineGeneration,
+           case .owner(let kind) = canonicalMemoryEventKind(rawEventCode: Int(type.rawValue)) {
+            question = sealedQuestionGate?.observe(kind, data: data, result: result)
+            if kind == .asrEnded, sealedQuestionGate?.lastBlockedOrdinal == result.callbackOrdinal {
+                block = sealedQuestionGate?.lastBlock
+            }
+        }
         providerCanonicalMemoryIngressLock.unlock()
         guard let result = frozenMemory.result else { return nil }
         return DialogEngineFrozenProviderMessage(
@@ -6195,7 +6712,8 @@ extension DialogEngineManager {
             callbackOrdinal: result.callbackOrdinal,
             metadata: result.metadata,
             canonicalOwnerDeliveredAtIngress: result.event?.role == .owner,
-            canonicalAssistantDeliveredAtIngress: frozenMemory.assistantDelivered
+            canonicalAssistantDeliveredAtIngress: frozenMemory.assistantDelivered,
+            sealedQuestion: question, sealBlock: block
         )
     }
 
@@ -6207,9 +6725,15 @@ extension DialogEngineManager {
         orbAudioRelay.activate(generation: engineGeneration, operation: dialogOperationID)
         liveFarewellRequest = nil
         observedLiveReplyIDs.removeAll()
+        observedSpeechQuestionIDs.removeAll()
+        submittedSpeech = LiveSubmittedSpeech()
+        greetingAwaitingStream = false
         providerCanonicalMemoryIngressLock.lock()
         farewellIngressScope = nil
+        speechIngressID = nil
         providerCanonicalAssistantIngressState.reset()
+        sealedQuestionGate = isRetrievalFirstLive
+            ? LiveSealedQuestionGate(operation: dialogOperationID, engine: engineGeneration) : nil
         let deliveryBinding = delegate.makeCanonicalTranscriptDeliveryBinding()
         rawCanonicalIngressRouter.install(
             engineGeneration: engineGeneration,
@@ -6232,6 +6756,7 @@ extension DialogEngineManager {
             expectedDialogOperationID: expectedDialogOperationID
         ) {
             farewellIngressScope = nil
+            sealedQuestionGate = nil
             providerCanonicalAssistantIngressState.reset()
         }
         providerCanonicalMemoryIngressLock.unlock()
@@ -6326,7 +6851,7 @@ extension DialogEngineManager {
         return true
     }
 
-    private func handleProviderMessage(_ frozen: DialogEngineFrozenProviderMessage) {
+    private func handleProviderMessage(_ frozen: DialogEngineFrozenProviderMessage, speechRequest: UUID?) {
         dispatchPrecondition(condition: .onQueue(.main))
         let type = frozen.type
         let data = frozen.data
@@ -6341,7 +6866,8 @@ extension DialogEngineManager {
             return
         }
         // Fence a pending read at accepted SDK ingress, before the UI delegate is queued.
-        if type == SEEventASRInfo || type == SEEventASRResponse || type == SEEventChatTextQueryConfirmed,
+        if !liveContextUpdates.questionIdentityEnabled,
+           type == SEEventASRInfo || type == SEEventASRResponse || type == SEEventChatTextQueryConfirmed,
            let request = liveContextUpdates.fetching {
             liveContextReadControl?.cancel()
             liveContextReadControl = nil
@@ -6401,7 +6927,22 @@ extension DialogEngineManager {
         )
 
         if consumeLiveFarewell(frozen) { return }
-        if let replyID = diagnosticMetadata.replyID { observedLiveReplyIDs.insert(replyID) }
+        let freshReply = diagnosticMetadata.replyID.map { observedLiveReplyIDs.insert($0).inserted } ?? false
+        let freshQuestion = isRetrievalFirstLive && (diagnosticMetadata.questionID.map {
+            observedSpeechQuestionIDs.insert($0).inserted
+        } ?? false)
+        if isRetrievalFirstLive, greetingAwaitingStream, type == SEEventTTSSentenceStart,
+           diagnosticMetadata.ttsType == "chat_tts_text", diagnosticMetadata.replyID != nil {
+            greetingAwaitingStream = false
+        }
+        if isRetrievalFirstLive, let question = submittedQuestion {
+            switch type {
+            case SEEventTTSSentenceStart, SEEventTTSSentenceEnd, SEEventTTSEnded,
+                 SEDecoderAudioData, SEPlayerAudioData, SEPlayerStartPlayAudio, SEPlayerFinishPlayAudio:
+                guard speechRequest == question.requestID, isCurrentSealedQuestion(question) else { return }
+            default: break
+            }
+        }
 
         if pendingTextReplyPlayback != nil {
             switch type {
@@ -6606,6 +7147,7 @@ extension DialogEngineManager {
             interruptForNewProviderQuestionIfNeeded(
                 metadata: providerMetadata,
                 recognizedText: parsedASRInfo?.text,
+                data: data,
                 callbackContext: callbackContext
             )
             // 重置静音超时计时器
@@ -6614,6 +7156,8 @@ extension DialogEngineManager {
             }
             // 解析 ASR 结果
             if let result = parsedASRInfo {
+                deliverLiveContextASR(result.text, isFinal: result.isFinal,
+                    metadata: providerMetadata, data: data, context: callbackContext)
                 if !frozen.canonicalOwnerDeliveredAtIngress {
                     emitCanonicalTranscriptEvent(
                         text: result.text,
@@ -6709,6 +7253,7 @@ extension DialogEngineManager {
             interruptForNewProviderQuestionIfNeeded(
                 metadata: providerMetadata,
                 recognizedText: parsedASRResponse?.text,
+                data: data,
                 callbackContext: callbackContext
             )
             // ASR 识别结果（流式，通过 is_interim 区分中间/最终）
@@ -6716,6 +7261,8 @@ extension DialogEngineManager {
                 manager.resetSilenceTimer()
             }
             if let result = parsedASRResponse {
+                deliverLiveContextASR(result.text, isFinal: result.isFinal,
+                    metadata: providerMetadata, data: data, context: callbackContext)
                 if !frozen.canonicalOwnerDeliveredAtIngress {
                     emitCanonicalTranscriptEvent(
                         text: result.text,
@@ -6774,6 +7321,22 @@ extension DialogEngineManager {
                 stage: "asrEnded",
                 callbackContext: callbackContext
             )
+            if let question = frozen.sealedQuestion, isCurrentSealedQuestion(question) {
+                deliverProviderCallback(callbackContext) { _, delegate in
+                    delegate.onSealedLiveQuestion(question)
+                }
+            } else if let block = frozen.sealBlock, isRetrievalFirstLive {
+                providerCanonicalMemoryIngressLock.lock()
+                let stillBlocked = sealedQuestionGate?.lastBlockedOrdinal == frozen.callbackOrdinal
+                providerCanonicalMemoryIngressLock.unlock()
+                if stillBlocked {
+                    PrivacySafeDiagnostics.log(subsystem: "DialogEngine", event: "liveQuestionUnverified",
+                                               states: ["reason": block.rawValue])
+                    deliverProviderCallback(callbackContext) { _, delegate in
+                        delegate.onUnverifiedLiveQuestion()
+                    }
+                }
+            }
             DDLogInfo("[DialogEngine] ASR 结束")
 
         case SEEventChatTextQueryConfirmed:
@@ -6786,6 +7349,7 @@ extension DialogEngineManager {
             interruptForNewProviderQuestionIfNeeded(
                 metadata: providerMetadata,
                 recognizedText: confirmedQueryText,
+                data: data,
                 callbackContext: callbackContext
             )
             guard selectDelegatedClientTTSRouteIfNeeded(force: true) else {
@@ -6810,6 +7374,8 @@ extension DialogEngineManager {
             }
             // 解析用户查询文本
             if let queryText = confirmedQueryText, !queryText.isEmpty {
+                deliverLiveContextASR(queryText, isFinal: true,
+                    metadata: providerMetadata, data: data, context: callbackContext)
                 // 检测结束关键词
                 if let keyword = checkEndKeyword(in: queryText) {
                     print("[DialogEngine] 🛑 用户确认文本中检测到结束关键词: \(keyword)")
@@ -6831,13 +7397,39 @@ extension DialogEngineManager {
                 print("[DialogEngine] skipped Fire TTS sentence start; Tencent owns audible playback")
                 return
             }
-            let (_, replyCorrelation) = observeProviderReplyEvent(
-                data,
-                stage: "ttsSentenceStart",
-                callbackContext: callbackContext
-            )
-            guard acceptsProviderReply(replyCorrelation) else { return }
+            let ttsMetadata = diagnosticMetadata
+            let replyCorrelation: DialogProviderReplyCorrelation
+            if isRetrievalFirstLive, let question = submittedQuestion {
+                if let q = submittedSpeech.speechQuestion, let r = submittedSpeech.reply {
+                    providerPCMDrain.observeSpeechStart(question: ttsMetadata.questionID,
+                        reply: ttsMetadata.replyID, boundQuestion: q, boundReply: r)
+                }
+                guard delegatedClientPlaybackState.phase == .submitted,
+                      let text = submittedGroundedText,
+                      submittedSpeech.bind(data, ingress: speechRequest, current: question.requestID,
+                                           freshQuestion: freshQuestion, freshReply: freshReply,
+                                           submittedText: text) else { return }
+                // This is a playback-only binding, never a native ASR match.
+                replyCorrelation = .unobserved
+            } else {
+                replyCorrelation = observeProviderReplyEvent(
+                    data, stage: "ttsSentenceStart", callbackContext: callbackContext
+                ).1
+                guard acceptsProviderReply(replyCorrelation) else { return }
+            }
             guard acceptsDelegatedTTSEvent(data, phase: .started) else { return }
+            if protectsLiveContextQuestionCorrelation(callbackContext),
+               replyCorrelation == .matched,
+               let questionID = ttsMetadata.questionID,
+               questionID == liveContextUpdates.questionID,
+               questionID == providerTurnCorrelation.currentQuestionID,
+               let replyID = ttsMetadata.replyID,
+               replyID == providerTurnCorrelation.currentReplyID {
+                liveContextAcceptedTTSIdentity = (
+                    callbackContext.dialogOperationId, callbackContext.engineGeneration,
+                    questionID, replyID
+                )
+            }
             if sessionLifetimePolicy == .userControlledLive,
                answerAuthority == .dreamJourneyBackend,
                let replyID = delegatedClientPlaybackReplyID {
@@ -6860,6 +7452,23 @@ extension DialogEngineManager {
             deliverProviderCallback(callbackContext) { manager, _ in
                 manager.resetSilenceTimer()
             }
+            if isRetrievalFirstLive {
+                guard let question = submittedQuestion, isCurrentSealedQuestion(question),
+                      let text = submittedGroundedText else { return }
+                submittedGroundedText = nil
+                let event = NativeLiveCanonicalTranscriptEvent(
+                    canonicalTurnID: question.engine.uuidString.lowercased() + ":assistant:" + question.requestID.uuidString,
+                    role: .assistant, text: text, finality: .complete, finalityEvidence: .confirmed,
+                    evidenceSource: .assistantStream, sealing: .observeAndSeal, capturedAt: Date())
+                guard rawCanonicalIngressRouter.deliverAssistant(event, engineGeneration: question.engine) else {
+                    deliverProviderCallback(callbackContext) { _, delegate in
+                        delegate.onError(error: DialogEngineError.productionConfigurationMissing)
+                    }
+                    return
+                }
+                deliverProviderCallback(callbackContext) { _, delegate in delegate.onTTSStarted(text: text) }
+                return
+            }
             if let text = parseTTSText(from: data), !text.isEmpty {
                 _ = updateCanonicalAssistantText(text)
                 if !chatBuffer.isEmpty {
@@ -6881,13 +7490,16 @@ extension DialogEngineManager {
                 print("[DialogEngine] skipped Fire TTS sentence end; Tencent owns audible playback")
                 return
             }
-            let (_, replyCorrelation) = observeProviderReplyEvent(
-                data,
-                stage: "ttsSentenceEnd",
-                callbackContext: callbackContext
-            )
-            guard acceptsProviderReply(replyCorrelation) else { return }
+            if isRetrievalFirstLive, let question = submittedQuestion {
+                guard submittedSpeech.matches(data, ingress: speechRequest, current: question.requestID) else { return }
+            } else {
+                let (_, correlation) = observeProviderReplyEvent(
+                    data, stage: "ttsSentenceEnd", callbackContext: callbackContext
+                )
+                guard acceptsProviderReply(correlation) else { return }
+            }
             guard acceptsDelegatedTTSEvent(data, phase: .sentenceEnded) else { return }
+            if isRetrievalFirstLive { return }
             if pendingTextReplyPlayback != nil {
                 return
             }
@@ -6906,12 +7518,14 @@ extension DialogEngineManager {
                 print("[DialogEngine] skipped Fire TTS ended; Tencent owns audible playback")
                 return
             }
-            let (_, replyCorrelation) = observeProviderReplyEvent(
-                data,
-                stage: "ttsEnded",
-                callbackContext: callbackContext
-            )
-            guard acceptsProviderReply(replyCorrelation) else { return }
+            if isRetrievalFirstLive, let question = submittedQuestion {
+                guard submittedSpeech.matches(data, ingress: speechRequest, current: question.requestID) else { return }
+            } else {
+                let (_, correlation) = observeProviderReplyEvent(
+                    data, stage: "ttsEnded", callbackContext: callbackContext
+                )
+                guard acceptsProviderReply(correlation) else { return }
+            }
             guard acceptsDelegatedTTSEvent(data, phase: .streamEnded) else { return }
             DDLogInfo("[DialogEngine] TTS 播放结束")
             if let playback = pendingTextReplyPlayback {
@@ -6926,6 +7540,9 @@ extension DialogEngineManager {
                     .synthesisEnded(replyID: replyID),
                     callbackContext: callbackContext
                 ) else { return }
+                if isRetrievalFirstLive {
+                    providerPCMDrain.synthesized(replyID: replyID, generation: callbackContext.engineGeneration)
+                }
                 DDLogInfo("[DialogEngine] delegated Live synthesis ended; awaiting player terminal event")
                 return
             }
@@ -6958,6 +7575,15 @@ extension DialogEngineManager {
             break
 
         case SEPlayerAudioData:
+            if isRetrievalFirstLive, let reply = delegatedClientPlaybackReplyID,
+               providerPCMDrain.played(data, replyID: reply, generation: callbackContext.engineGeneration),
+               emitDelegatedPlaybackProgress(.audioFinished(replyID: reply), callbackContext: callbackContext) {
+                recordNativeLiveDiagnostic(event: "playerPCMDrained", reason: "decodedPlayerSamplesVerified")
+                delegatedClientTTSReplyIDs.remove(reply)
+                resetDelegatedClientPlaybackState()
+                isAISpeaking = false
+                return
+            }
             if isProviderOwnedLive, config.enablePlayer,
                providerPCMDrain.played(data,
                    replyID: providerTurnCorrelation.currentReplyID,
@@ -6985,6 +7611,9 @@ extension DialogEngineManager {
             break
 
         case SEDecoderAudioData:
+            if isRetrievalFirstLive, let reply = delegatedClientPlaybackReplyID {
+                providerPCMDrain.decodedDelegated(data, replyID: reply, generation: callbackContext.engineGeneration)
+            }
             if isProviderOwnedLive, config.enablePlayer {
                 providerPCMDrain.decoded(data,
                     replyID: providerTurnCorrelation.currentReplyID,
@@ -7014,10 +7643,27 @@ extension DialogEngineManager {
                 return
             }
             isAISpeaking = true
-            providerInterruptionState.beginAudibleReply(
-                questionID: providerTurnCorrelation.currentQuestionID,
-                generation: callbackContext.engineGeneration
-            )
+            // A matched old TTS can start after a new question's ID arrived.
+            // With no current reply, this event cannot establish that the new
+            // question is already audible. Do not assign either question here.
+            let unboundStartAfterNewQuestion: Bool
+            if protectsLiveContextQuestionCorrelation(callbackContext), speakingBefore,
+               let accepted = liveContextAcceptedTTSIdentity,
+               accepted.operation == callbackContext.dialogOperationId,
+               accepted.engineGeneration == callbackContext.engineGeneration,
+               accepted.questionID != liveContextUpdates.questionID,
+               liveContextUpdates.questionID == providerTurnCorrelation.currentQuestionID,
+               providerTurnCorrelation.currentReplyID == nil {
+                unboundStartAfterNewQuestion = true
+            } else {
+                unboundStartAfterNewQuestion = false
+            }
+            if !unboundStartAfterNewQuestion {
+                providerInterruptionState.beginAudibleReply(
+                    questionID: providerTurnCorrelation.currentQuestionID,
+                    generation: callbackContext.engineGeneration
+                )
+            }
             DDLogInfo("[DialogEngine] 播放器开始播放")
             _ = providerReplyPlaybackState.receive(
                 .playerStarted,
@@ -7443,6 +8089,7 @@ extension DialogEngineManager {
 
         let result = engine.send(SEDirectiveEventSayHello, data: jsonStr)
         if result == SENoError {
+            greetingAwaitingStream = isRetrievalFirstLive
             DDLogInfo("[DialogEngine] greeting submitted characters=\(greeting.count)")
         } else {
             DDLogError("[DialogEngine] greeting submission failed code=\(result.rawValue)")

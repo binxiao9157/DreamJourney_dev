@@ -2424,6 +2424,8 @@ struct OwnerTruthMemoryChangeSetGroupProposal: Equatable, Sendable {
     let members: [OwnerTruthMemoryChangeSetGroupProposalMember]
     let dependencies: [OwnerTruthMemoryChangeSetGroupDependency]
 
+    // Owner-only review material lives only in this in-memory preview, never in a pending binding.
+    private(set) var ownerReviewMaterial: OwnerTruthLiveOwnerReviewMaterial? = nil
     let themeBinding: OwnerTruthLiveThemeBinding?
     init(backendJSONObject object: [String: Any], expectedVaultID: OwnerTruthVaultID,
          expectedThemeBinding: OwnerTruthLiveThemeBinding? = nil) throws {
@@ -16638,6 +16640,157 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         }
     }
 
+    /// Reads only the explicitly bound session files, under the store's transaction lock.
+    /// UI must compare this snapshot again immediately before reserving a command.
+    func localRecognitionReview(for lease: AccountLease,
+                                material: OwnerTruthLiveOwnerReviewMaterial) -> OwnerTruthLocalRecognitionReview {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            var hasRecord = false
+            func blocked() -> OwnerTruthLocalRecognitionReview {
+                .init(conflicts: [], canSave: false, canReject: false, hasLocalRecord: hasRecord, stateDigest: "unavailable")
+            }
+            guard material.ownerID == lease.subjectId, material.vaultID == lease.vaultId,
+                  !material.evidenceTurns.isEmpty else { return blocked() }
+            var states: [String] = []
+            var conflicts: [OwnerTruthLocalRecognitionReview.Conflict] = []
+            var unresolved = false
+            var loaded: [String: Envelope] = [:]
+            var absent = Set<String>()
+            do {
+                for evidence in material.evidenceTurns.sorted(by: {
+                    ($0.productSessionID, $0.sequence) < ($1.productSessionID, $1.sequence)
+                }) {
+                    let session = try Self.normalizedProductSessionID(evidence.productSessionID)
+                    let url = fileURL(accountLease: lease, productSessionID: session)
+                    guard evidence.generation == 1 else { return blocked() }
+                    if absent.contains(session) { states.append("absent:" + session); continue }
+                    let envelope: Envelope
+                    if let cached = loaded[session] { envelope = cached }
+                    else {
+                        let data: Data
+                        do { data = try Data(contentsOf: url) }
+                        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                            absent.insert(session); states.append("absent:" + session); continue
+                        }
+                        hasRecord = true
+                        envelope = try Self.decoder().decode(Envelope.self, from: data)
+                        guard envelope.schemaVersion == Self.schemaVersion,
+                              envelope.scopeDigest == Self.scopeDigest(for: lease), envelope.productSessionID == session,
+                              Self.isValid(envelope) else { return blocked() }
+                        loaded[session] = envelope
+                    }
+                    guard let start = envelope.preparedStartCommand, start.entryMode == .live,
+                          start.sessionID.rawValue.uuidString.lowercased() == evidence.sessionID,
+                          start.productSessionID == session, start.recoveryProtocol == "live-recovery-v1",
+                          envelope.acceptedRecoveryProtocol == start.recoveryProtocol,
+                          envelope.startDispatchState == .committed,
+                          envelope.recoveryProgress.map({ $0.generation == evidence.generation
+                              && $0.sessionId == start.sessionID.rawValue }) ?? true else { return blocked() }
+                    // Owner text goes through the Live coordinator's direct enqueue path.
+                    // Its writer explicitly initializes all canonical counters/collections.
+                    // ACK removes the body, so do not invent a local ASR or infer a missing legacy field.
+                    if envelope.nextCaptureOrdinal == 0, envelope.canonicalTurns?.isEmpty == true,
+                       envelope.canonicalMembers?.isEmpty == true, envelope.canonicalCaptureIssues?.isEmpty == true,
+                       envelope.closeManifest?.isEmpty != false, envelope.resolvedCloseManifestHandoffIDs?.isEmpty != false,
+                       envelope.handledCanonicalHandoffs?.isEmpty != false, envelope.canonicalOverflowGap != true {
+                        guard envelope.ownerTurnCount > 0, envelope.ownerTurnCount <= envelope.lastClientSequenceNumber,
+                              evidence.sequence <= envelope.lastClientSequenceNumber else { return blocked() }
+                        for entry in envelope.pendingTurns where entry.delivery.clientSequenceNumber == evidence.sequence
+                            || entry.delivery.messageID.rawValue.uuidString.lowercased() == evidence.messageID {
+                            let delivery = entry.delivery
+                            guard delivery.role == .owner, delivery.clientSequenceNumber == evidence.sequence,
+                                  delivery.messageID.rawValue.uuidString.lowercased() == evidence.messageID,
+                                  Self.digest(delivery.text) == evidence.contentHash else { return blocked() }
+                        }
+                        states.append("direct:" + evidence.sessionID + ":" + evidence.messageID + ":" + evidence.contentHash)
+                        continue
+                    }
+                    let matched = (envelope.canonicalTurns ?? []).filter {
+                        $0.deliveryMessageID?.rawValue.uuidString.lowercased() == evidence.messageID
+                    }
+                    guard matched.count == 1, let turn = matched.first, turn.role == .owner,
+                          turn.isSealed == true, Self.isTrustedStoredFinal(turn),
+                          Self.digest(turn.text) == evidence.contentHash,
+                          turn.selectedObservationID?.isEmpty == false,
+                          turn.selectedFinalityEvidence == .explicitFinal, turn.selectedIngressOrdinal != nil,
+                          turn.selectedEvidenceSource == .resultsIsInterim || turn.selectedEvidenceSource == .legacyDefinite,
+                          (envelope.handledCanonicalHandoffs ?? []).contains(where: {
+                              $0.canonicalTurnID == turn.canonicalTurnID && $0.role == .owner && $0.persistedBody
+                                  && $0.eventIngressOrdinal == turn.selectedIngressOrdinal
+                                  && $0.observationIDHash == turn.selectedObservationID.map(Self.digest)
+                                  && $0.evidenceSource == turn.selectedEvidenceSource
+                          }) else { return blocked() }
+                    // At close, an accepted observation can still be waiting for disk.
+                    // Never certify the prior text before all handoffs for this utterance settle.
+                    let resolved = Set(envelope.resolvedCloseManifestHandoffIDs ?? [])
+                    guard envelope.canonicalOverflowGap != true,
+                          !(envelope.closeManifest ?? []).contains(where: {
+                              $0.canonicalTurnID == turn.canonicalTurnID && !resolved.contains($0.handoffID)
+                          }) else { return blocked() }
+                    // Delivery numbers are immutable. ACK can remove the pending copy;
+                    // then only a complete contiguous canonical delivery set proves the number.
+                    if let pending = envelope.pendingTurns.first(where: { $0.delivery.messageID == turn.deliveryMessageID }) {
+                        guard pending.delivery.role == .owner, pending.delivery.clientSequenceNumber == evidence.sequence,
+                              pending.delivery.text == turn.text else { return blocked() }
+                    } else {
+                        let delivered = (envelope.canonicalTurns ?? []).filter { $0.deliveryMessageID != nil }.sorted { $0.captureOrdinal < $1.captureOrdinal }
+                        guard delivered.count == envelope.lastClientSequenceNumber,
+                              delivered.firstIndex(where: { $0.deliveryMessageID == turn.deliveryMessageID }).map({ $0 + 1 }) == evidence.sequence else { return blocked() }
+                    }
+                    let issues = (envelope.canonicalCaptureIssues ?? []).filter { $0.canonicalTurnID == turn.canonicalTurnID }
+                    var state = [session, evidence.sessionID, String(evidence.generation), evidence.messageID,
+                                 String(evidence.sequence), evidence.contentHash, turn.canonicalTurnID]
+                    if !issues.isEmpty {
+                        // An issue stores the identity of the *first* conflicting observation.
+                        // A later callback may have overwritten the only text slot. Never guess.
+                        guard let issue = issues.first, issue.reason == .immutableBodyConflict else { return blocked() }
+                        let latest = turn.latestObservedText
+                        let trustedFinal = turn.latestObservedFinality == .complete
+                            && turn.latestObservedFinalityEvidence == .explicitFinal
+                        let source = turn.latestObservedEvidenceSource
+                        let reliableSource = source == .resultsIsInterim || source == .legacyDefinite
+                        let exact = issues.count == 1 && trustedFinal && reliableSource
+                            && issue.evidenceSource == source && issue.ingressOrdinal != nil
+                            && issue.ingressOrdinal == turn.latestIngressOrdinal
+                            && (envelope.handledCanonicalHandoffs ?? []).contains(where: {
+                                $0.canonicalTurnID == turn.canonicalTurnID && $0.role == .owner && $0.persistedBody
+                                    && $0.eventIngressOrdinal == issue.ingressOrdinal
+                                    && $0.observationIDHash == issue.observationIDHash && $0.evidenceSource == source
+                            })
+                            && issue.observationIDHash != nil && turn.latestObservationID.map(Self.digest) == issue.observationIDHash
+                            && latest != nil && latest != turn.text
+                        if exact, let latest, let observedHash = issue.observationIDHash, let ordinal = issue.ingressOrdinal {
+                            conflicts.append(.init(sealedText: turn.text, laterText: latest))
+                            state += ["conflict", observedHash, String(ordinal), latest]
+                        } else {
+                            // The original card is still proved above; only its explicit rejection is safe.
+                            unresolved = true
+                            conflicts.append(.init(sealedText: turn.text, laterText: nil))
+                            state += ["unresolved", issue.observationIDHash ?? "", String(issue.ingressOrdinal ?? 0),
+                                      turn.latestObservationID ?? "", String(turn.latestIngressOrdinal ?? 0), latest ?? ""]
+                        }
+                    } else {
+                        // Missing evidence must never masquerade as a clean recognition.
+                        guard let latest = turn.latestObservedText, latest == turn.text || Self.isSingleChinesePeriodEquivalent(latest, turn.text),
+                              turn.latestObservedFinality != nil, turn.latestObservedFinalityEvidence != nil,
+                              turn.latestObservedEvidenceSource != nil else { return blocked() }
+                        state += ["clear", turn.latestObservedText ?? turn.text,
+                                  turn.latestObservedFinality?.rawValue ?? "",
+                                  turn.latestObservedFinalityEvidence?.rawValue ?? "",
+                                  turn.latestObservedEvidenceSource?.rawValue ?? ""]
+                    }
+                    states.append(Self.digest(state.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")))
+                }
+                return .init(conflicts: conflicts,
+                    canSave: material.verified && material.allowedActions.contains("accept") && !unresolved,
+                    canReject: material.allowedActions.contains("reject"), hasLocalRecord: hasRecord,
+                    stateDigest: Self.digest(states.joined(separator: "|")))
+            } catch { return blocked() }
+        }
+    }
+
     @discardableResult
     func prepareStart(
         _ command: OwnerTruthInterviewNaturalInputStartCommand,
@@ -19217,7 +19370,89 @@ enum OwnerTruthCandidateReviewTransportExposure: Equatable, Sendable {
     case exposed
 }
 
+enum OwnerTruthLiveConfirmationGate {
+    // Keep unresolved Live receipts across ordinary launches. Additional
+    // review-coverage and local transcript features have independent gates.
+    static let isEnabled = true
+}
+
+/// Additional checks belong only to the opted-in Live theme lane. Shared
+/// group decoding remains compatible with existing callers and receipts.
+enum OwnerTruthLiveConfirmationContract {
+    static func previewMatches(_ proposal: OwnerTruthMemoryChangeSetGroupProposal,
+        theme: OwnerTruthLiveTheme, edits: [String: String], rejecting: Bool) -> Bool {
+        guard proposal.themeBinding == theme.binding,
+              Set(proposal.members.map(\.candidateID)) == Set(theme.members.map(\.candidateID)),
+              Set(edits.keys).isSubset(of: Set(theme.members.map(\.atomID))) else { return false }
+        return theme.members.allSatisfy { member in
+            let action: OwnerTruthCandidateReviewAction = rejecting ? .reject
+                : (edits[member.atomID] == nil ? .accept : .correct)
+            return proposal.members.first(where: { $0.candidateID == member.candidateID })?.action == action
+        }
+    }
+
+    // The shared classifier intentionally retains its existing contract. In
+    // this lane a reused command with changed payload can receive this code
+    // after its first decision was already committed; it cannot unlock writes.
+    static func requiresOriginalDecisionLookup(_ outcome: OwnerTruthMemoryChangeSetGroupReviewTransportOutcome) -> Bool {
+        guard case .serverRejected(let error) = outcome else { return false }
+        guard let clientError = error as? DreamJourneyBackendClient.ClientError,
+              case .backendError(let status, let context) = clientError else { return true }
+        if context.liveThemeRejection != nil { return status != 409 }
+        // Keep the shared classification unchanged. Only a current wire code
+        // at its actual HTTP status can authorize this Live record's cleanup.
+        switch (status, context.liveThemeWireCode) {
+        case (409, "ownerTruthCandidateVersionConflict"),
+             (404, "ownerTruthCandidateReviewUnavailable"),
+             (403, "release_policy_denied"):
+            return false
+        default:
+            return true
+        }
+    }
+
+    static func receiptID(vaultID: String, commandID: String) -> UUID {
+        // Matches group_receipt_id in the current server contract: UUIDv5 over
+        // namespace bytes followed by vault + ':' + lowercase SHA256(command).
+        var namespace = UUID(uuidString: "d35ac024-1a96-4c8c-9b68-5f0d4ffda9fe")!.uuid
+        let command = commandID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hash = SHA256.hash(data: Data(command.utf8)).map { String(format: "%02x", $0) }.joined()
+        var data = withUnsafeBytes(of: &namespace) { Data($0) }
+        data.append(Data((vaultID + ":" + hash).utf8))
+        var bytes = Array(Insecure.SHA1.hash(data: data).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x50
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    static func validate(_ result: OwnerTruthMemoryChangeSetGroupCommitResult,
+        vaultID: String, commandID: String, binding: OwnerTruthMemoryChangeSetGroupBinding,
+        isLookup: Bool = false) throws {
+        guard result.groupReceiptID.rawValue == receiptID(vaultID: vaultID, commandID: commandID),
+              !isLookup || result.outcome == .deduplicated,
+              result.groupProposalID.rawValue == binding.proposalID,
+              result.groupProposalHash == binding.proposalHash,
+              result.baseMemoryRevision == binding.baseMemoryRevision,
+              result.members.map(\.candidateID.rawValue) == binding.candidateIDs,
+              result.members.map(\.decision.rawValue) == binding.terminalDecisions,
+              result.members.allSatisfy({ member in
+                  if member.decision == .rejected {
+                      return member.activationOutcome == .notApplicable && member.memoryID == nil
+                          && member.memoryVersionID == nil && member.memoryVersion == nil
+                  }
+                  return (member.decision == .accepted || member.decision == .corrected)
+                      && member.activationOutcome != .notApplicable && member.memoryID != nil
+                      && member.memoryVersionID != nil && member.memoryVersion != nil
+              }) else {
+            throw OwnerTruthRemoteContractError.invalidDecision("Live result does not bind the original command and decision")
+        }
+    }
+}
+
 enum OwnerTruthMemoryChangeSetGroupReviewTransportOutcome {
+    enum Scope { case general, liveTheme }
+
     case notSent(Error)
     case outcomeUnknown(Error)
     case serverRejected(Error)
@@ -19225,13 +19460,22 @@ enum OwnerTruthMemoryChangeSetGroupReviewTransportOutcome {
 
     static func classify(
         _ result: Result<OwnerTruthMemoryChangeSetGroupCommitResult, Error>,
-        exposure: OwnerTruthCandidateReviewTransportExposure = .unknown
+        exposure: OwnerTruthCandidateReviewTransportExposure = .unknown,
+        scope: Scope = .general
     ) -> OwnerTruthMemoryChangeSetGroupReviewTransportOutcome {
         switch result {
         case .success(let result):
             return .committed(result)
         case .failure(let error):
             if exposure == .notExposed { return .notSent(error) }
+            if scope == .liveTheme {
+                guard exposure == .exposed else { return .outcomeUnknown(error) }
+                if let clientError = error as? DreamJourneyBackendClient.ClientError,
+                   case .backendError(409, let context) = clientError,
+                   context.liveThemeRejection != nil {
+                    return .serverRejected(error)
+                }
+            }
             if exposure == .exposed {
                 if let clientError = error as? DreamJourneyBackendClient.ClientError,
                    case .backendError(_, let context) = clientError,
@@ -19333,6 +19577,8 @@ struct OwnerTruthMemoryChangeSetGroupPendingResultRecord: Codable, Equatable, Se
     let vaultID: String
     let commandID: String
     let binding: OwnerTruthMemoryChangeSetGroupBinding
+    // Optional for old records/readers. Its absence never guesses a Live origin.
+    let liveThemeBinding: OwnerTruthLiveThemeBinding?
     let createdAt: Date
 
     init(
@@ -19347,6 +19593,7 @@ struct OwnerTruthMemoryChangeSetGroupPendingResultRecord: Codable, Equatable, Se
         self.vaultID = vaultID.rawValue
         self.commandID = commandID
         binding = OwnerTruthMemoryChangeSetGroupBinding(proposal: proposal)
+        liveThemeBinding = OwnerTruthLiveConfirmationGate.isEnabled ? proposal.themeBinding : nil
         self.createdAt = createdAt
     }
 }
@@ -19373,6 +19620,32 @@ extension OwnerTruthCandidateReviewPendingResultStoring {
     ) throws -> [OwnerTruthMemoryChangeSetGroupPendingResultRecord] { [] }
     func upsertGroup(_ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord) throws {}
     func removeGroup(subjectID: String, vaultID: String, commandID: String) throws {}
+}
+
+/// Serializes this Live lane's check/insert and compare/remove across page
+/// instances in this process. It does not add a cross-process writer protocol.
+enum OwnerTruthLiveConfirmationPendingAccess {
+    private static let lock = NSLock()
+
+    static func reserve(_ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord,
+        in store: OwnerTruthCandidateReviewPendingResultStoring) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard try store.groupRecords(subjectID: record.subjectID, vaultID: record.vaultID).isEmpty,
+              try store.records(subjectID: record.subjectID, vaultID: record.vaultID).isEmpty else {
+            throw OwnerTruthRemoteContractError.invalidCommand("Another review is unresolved")
+        }
+        try store.upsertGroup(record)
+    }
+
+    @discardableResult
+    static func removeOriginal(_ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord,
+        from store: OwnerTruthCandidateReviewPendingResultStoring) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let records = try store.groupRecords(subjectID: record.subjectID, vaultID: record.vaultID)
+        guard records.first(where: { $0.commandID == record.commandID }) == record else { return false }
+        try store.removeGroup(subjectID: record.subjectID, vaultID: record.vaultID, commandID: record.commandID)
+        return true
+    }
 }
 
 final class OwnerTruthCandidateReviewTransientPendingResultStore:
@@ -20335,6 +20608,36 @@ final class OwnerTruthCandidateReviewUseCase {
     private var snapshotBehindRetryCount = 0
     private var inboxReadContext: OwnerTruthCandidateInboxReadContext?
     private var pendingReviewNotice: OwnerTruthCandidateInboxNotice?
+    // Session-only feedback. A list refresh or a missing card cannot prove a decision.
+    enum VerifiedGroupDecision { case saved, declined, mixed }
+    private(set) var verifiedGroup: (decision: VerifiedGroupDecision, members: Set<OwnerTruthRecordID>)?
+    // Keep the exclusion identity after transient feedback is consumed. An old
+    // list response must not offer the resolved version again in this session.
+    private var resolvedLiveThemes: [String: (binding: OwnerTruthLiveThemeBinding, members: Set<OwnerTruthRecordID>)] = [:]
+
+    @discardableResult
+    func recordVerifiedLiveThemeCompletion(_ commit: OwnerTruthMemoryChangeSetGroupCommitResult,
+        record: OwnerTruthMemoryChangeSetGroupPendingResultRecord, theme: OwnerTruthLiveTheme) -> Bool {
+        let validation = accountLeaseRuntime.validate(accountLease, at: .commit)
+        guard OwnerTruthLiveConfirmationGate.isEnabled, validation.allowed, !validation.sessionRotated,
+              record.subjectID == accountLease.subjectId, record.vaultID == accountLease.vaultId,
+              let binding = record.liveThemeBinding, binding == theme.binding,
+              Set(record.binding.candidateIDs) == Set(theme.members.map(\.candidateID.rawValue)) else { return false }
+        do {
+            try OwnerTruthLiveConfirmationContract.validate(commit, vaultID: record.vaultID,
+                commandID: record.commandID, binding: record.binding)
+        } catch { return false }
+        minimumKnownMemoryRevision = max(minimumKnownMemoryRevision ?? commit.appliedMemoryRevision,
+            commit.appliedMemoryRevision)
+        resolvedLiveThemes[binding.topicId] = (binding, Set(commit.members.map(\.candidateID)))
+        return true
+    }
+
+    func isResolvedLiveTheme(_ theme: OwnerTruthLiveTheme) -> Bool {
+        guard OwnerTruthLiveConfirmationGate.isEnabled,
+              let resolved = resolvedLiveThemes[theme.binding.topicId] else { return false }
+        return theme.binding == resolved.binding && Set(theme.members.map(\.candidateID)) == resolved.members
+    }
     private var requiresFreshInboxAfterGroupResolution = false
     private let groupPendingLookupTimeout: TimeInterval
     private let groupPendingLookupScheduler: GroupPendingLookupScheduler
@@ -20393,7 +20696,28 @@ final class OwnerTruthCandidateReviewUseCase {
         self.groupPendingLookupScheduler = groupPendingLookupScheduler
     }
 
+    /// Appearance may outlive a credential rotation even when no command is pending.
+    /// Reuse the existing full-scope successor check before the list reads or opens a card.
+    @discardableResult
+    func synchronizeLiveReviewContextIfNeeded() -> (allowed: Bool, refreshed: Bool) {
+        guard OwnerTruthLiveReviewCoverageGate.isEnabled else { return (true, false) }
+        let rotated = accountLeaseRuntime.validate(accountLease, at: .request).sessionRotated
+        guard beginRequestOrFail(requireFeatureGate: false) != nil else {
+            // An unavailable current account must not hide the original pending
+            // command's blocked state. Inspect only its local scope; never query it.
+            if (try? pendingResultStore.groupRecords(subjectID: accountLease.subjectId,
+                vaultID: accountLease.vaultId).isEmpty) != true {
+                groupPendingRecoveryState = .blocked
+            }
+            return (false, false)
+        }
+        if rotated { refresh() }
+        return (true, rotated)
+    }
+
     func resumePendingReviewResultIfNeeded() {
+        let context = synchronizeLiveReviewContextIfNeeded()
+        guard context.allowed, !context.refreshed else { return }
         switch recoverPendingReviewResultIfNeeded() {
         case .handled, .none:
             return
@@ -20407,6 +20731,7 @@ final class OwnerTruthCandidateReviewUseCase {
         _ intent: OwnerTruthCandidateReviewIntent,
         intentID: UUID = UUID()
     ) -> UUID {
+        if !requiresFreshInboxAfterGroupResolution { verifiedGroup = nil }
         switch intent {
         case .refresh:
             refresh()
@@ -21040,6 +21365,17 @@ final class OwnerTruthCandidateReviewUseCase {
     }
 
     private func invalidateReviewContext(for successor: AccountLease) {
+        verifiedGroup = nil
+        if OwnerTruthLiveReviewCoverageGate.isEnabled {
+            // Same-scope verified exclusions survive credential replacement.
+            activeGroupResultLookup = nil
+            activeInboxRefreshRequestID = nil
+            hasTrailingInboxRefresh = false
+            trailingSnapshotBehindRetry = false
+            inboxReadContext = nil
+        } else {
+            resolvedLiveThemes.removeAll()
+        }
         operationGeneration &+= 1
         accountLease = successor
         candidatesByID.removeAll()
@@ -21586,6 +21922,7 @@ final class OwnerTruthCandidateReviewUseCase {
             commandID: record.commandID
         )
         activeGroupResultLookup = identity
+        verifiedGroup = nil
         groupPendingRecoveryState = .checking
         pendingReviewNotice = .reviewOutcomeUnknown
         logGroupPendingRecoveryEvent(
@@ -21670,6 +22007,25 @@ final class OwnerTruthCandidateReviewUseCase {
             transitionFailure(.reviewOutcomeUnknown)
             return
         }
+        if OwnerTruthLiveConfirmationGate.isEnabled, record.liveThemeBinding != nil {
+            do {
+                let current = try pendingResultStore.groupRecords(subjectID: record.subjectID, vaultID: record.vaultID)
+                if !current.contains(record) {
+                    // A trusted terminal callback may have resolved the original
+                    // while this GET was in flight. Re-read; never relock it or
+                    // consume a replacement record using the stale result.
+                    groupPendingRecoveryState = .none
+                    pendingReviewNotice = nil
+                    refresh(checkPendingResults: true)
+                    return
+                }
+            } catch {
+                groupPendingRecoveryState = .blocked
+                pendingReviewNotice = .reviewResultInconsistent
+                transitionFailure(.reviewResultInconsistent)
+                return
+            }
+        }
         switch result {
         case .success(let lookup) where lookup.status == .found:
             guard let commit = lookup.commitResult else {
@@ -21678,12 +22034,26 @@ final class OwnerTruthCandidateReviewUseCase {
                 transitionFailure(.reviewResultInconsistent)
                 return
             }
+            if OwnerTruthLiveConfirmationGate.isEnabled, record.liveThemeBinding != nil {
+                do {
+                    try OwnerTruthLiveConfirmationContract.validate(commit, vaultID: record.vaultID,
+                        commandID: record.commandID, binding: record.binding, isLookup: true)
+                } catch {
+                    groupPendingRecoveryState = .unresolved
+                    pendingReviewNotice = .reviewOutcomeUnknown
+                    transitionFailure(.reviewOutcomeUnknown)
+                    return
+                }
+            }
             do {
-                try pendingResultStore.removeGroup(
-                    subjectID: record.subjectID,
-                    vaultID: record.vaultID,
-                    commandID: record.commandID
-                )
+                if OwnerTruthLiveConfirmationGate.isEnabled, record.liveThemeBinding != nil {
+                    guard try OwnerTruthLiveConfirmationPendingAccess.removeOriginal(record, from: pendingResultStore) else {
+                        throw OwnerTruthRemoteContractError.invalidDecision("Pending Live command changed")
+                    }
+                } else {
+                    try pendingResultStore.removeGroup(subjectID: record.subjectID,
+                        vaultID: record.vaultID, commandID: record.commandID)
+                }
             } catch {
                 groupPendingRecoveryState = .blocked
                 pendingReviewNotice = .reviewResultInconsistent
@@ -21694,6 +22064,19 @@ final class OwnerTruthCandidateReviewUseCase {
                 minimumKnownMemoryRevision ?? commit.appliedMemoryRevision,
                 commit.appliedMemoryRevision
             )
+            if OwnerTruthLiveConfirmationGate.isEnabled, let binding = record.liveThemeBinding {
+                let decisions = commit.members.map(\.decision)
+                let verified: VerifiedGroupDecision
+                if !decisions.isEmpty, decisions.allSatisfy({ $0 == .accepted || $0 == .corrected }) {
+                    verified = .saved
+                } else if !decisions.isEmpty, decisions.allSatisfy({ $0 == .rejected }) {
+                    verified = .declined
+                } else {
+                    verified = .mixed
+                }
+                verifiedGroup = (verified, Set(commit.members.map(\.candidateID)))
+                resolvedLiveThemes[binding.topicId] = (binding, Set(commit.members.map(\.candidateID)))
+            }
             requiresFreshInboxAfterGroupResolution = true
             groupPendingRecoveryState = .refreshing
             logGroupPendingRecoveryEvent(
@@ -22045,6 +22428,8 @@ final class OwnerTruthCandidateReviewUseCase {
     }
 
     private func resetForUnavailable(_ notice: OwnerTruthCandidateInboxNotice) {
+        verifiedGroup = nil
+        resolvedLiveThemes.removeAll()
         let hadGroupPendingRecovery = activeGroupResultLookup != nil
             || groupPendingRecoveryState.protectsReviewWrites
             || requiresFreshInboxAfterGroupResolution
@@ -26492,6 +26877,15 @@ final class OwnerTruthCandidateEditDraftStore {
         guard try read(candidateID, lease) == next else { throw StoreError.corruptDraft }
         return next
     }
+    /// Live completion alone uses the entire reviewed value as its CAS token.
+    /// Revision-only deletion remains unchanged for the existing entry points.
+    func discardReviewedLiveDraft(_ expected: Draft, for lease: AccountLease) throws {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        guard expected.scopeDigest == (try scope(lease)) else { throw StoreError.invalidDraft }
+        guard let current = try read(expected.candidateID, lease) else { return }
+        guard current == expected else { throw StoreError.staleEdit }
+        try FileManager.default.removeItem(at: location(expected.candidateID, lease))
+    }
     func discard(candidateID: String, expectedEditRevision: Int, for lease: AccountLease) throws {
         Self.lock.lock(); defer { Self.lock.unlock() }
         guard let old = try read(candidateID, lease) else { return }
@@ -26710,6 +27104,10 @@ struct OwnerTruthLiveTheme: Equatable, Sendable {
         var payload = binding.backendPayload
         payload["commandId"] = commandID; payload["action"] = rejecting ? "reject" : "accept"
         payload["primaryEdits"] = rejecting ? [:] : edits
+        if OwnerTruthLiveReviewCoverageGate.isEnabled {
+            payload["reviewProtocol"] = OwnerTruthLiveOwnerReviewMaterial.activeReviewProtocol
+            if let proposal { payload["reviewCoverageDigest"] = proposal.ownerReviewMaterial?.coverageDigest }
+        }
         if let proposal {
             payload["expectedMemoryRevision"] = proposal.baseMemoryRevision
             payload["expectedGroupProposalId"] = proposal.proposalID.rawValue.uuidString.lowercased()
@@ -26772,5 +27170,180 @@ struct OwnerTruthLiveBackpressureMonitor {
         let stalled = [clientStalledSince, serverStalledSince].compactMap { $0 }.contains { now.timeIntervalSince($0) >= 60 }
         didStop = stalled || backlog?.budgetExhausted == true
         return didStop
+    }
+}
+
+
+/// Independent rollout. Existing result recovery is a prerequisite; release remains closed.
+enum OwnerTruthLiveReviewCoverageGate {
+    static var isEnabled: Bool {
+        #if DEBUG || UI_QA_SIMULATOR
+        return OwnerTruthLiveConfirmationGate.isEnabled && ProcessInfo.processInfo.arguments.contains("DJEnableLiveReviewCoverage")
+        #else
+        return false
+        #endif
+    }
+}
+
+/// Independent, default-closed rollout; never bypasses the existing coverage gate.
+enum OwnerTruthLiveLocalReviewGate {
+    static var isEnabled: Bool {
+        #if DEBUG || UI_QA_SIMULATOR
+        return OwnerTruthLiveReviewCoverageGate.isEnabled && ProcessInfo.processInfo.arguments.contains("DJEnableLiveLocalReview")
+        #else
+        return false
+        #endif
+    }
+}
+
+/// Memory-only UI snapshot. No local recognition text is encoded into a request.
+struct OwnerTruthLocalRecognitionReview: Equatable, Sendable {
+    struct Conflict: Equatable, Sendable {
+        let sealedText: String
+        let laterText: String?
+    }
+    let conflicts: [Conflict]
+    let canSave: Bool
+    let canReject: Bool
+    /// Distinguishes a device with no ledger from an inspected ledger.
+    let hasLocalRecord: Bool
+    fileprivate let stateDigest: String
+}
+
+struct OwnerTruthLiveOwnerReviewMaterial: Equatable, Sendable {
+    static let reviewProtocol = "owner-truth-live-review-coverage-v1"
+    static let schemaVersion = "owner-truth-live-owner-review-material-v1"
+    static var activeReviewProtocol: String { OwnerTruthLiveLocalReviewGate.isEnabled ? "owner-truth-live-review-coverage-v2" : reviewProtocol }
+    static var activeSchemaVersion: String { OwnerTruthLiveLocalReviewGate.isEnabled ? "owner-truth-live-owner-review-material-v2" : schemaVersion }
+    struct EvidenceTurn: Equatable, Sendable {
+        let sessionID: String
+        let productSessionID: String
+        let generation: Int
+        let messageID: String
+        let sequence: Int
+        let contentHash: String
+    }
+    struct Turn: Equatable, Sendable {
+        let messageID: String
+        let sequence: Int
+        let text: String
+    }
+    let evidenceTurns: [EvidenceTurn]
+    let ownerID: String
+    let vaultID: String
+    let coverageDigest: String
+    let commandHash: String
+    let verified: Bool
+    let allowedActions: [String]
+    let turns: [Turn]
+
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    static func canonicalDigest(_ object: [String: Any]) throws -> String {
+        // Foundation's JSON writer expands 0.9 to 0.90000000000000002 on Darwin.
+        // The service uses Python's shortest round-trip finite double spelling.
+        func canonical(_ value: Any) throws -> String {
+            if let dictionary = value as? [String: Any] {
+                return "{" + (try dictionary.keys.sorted().map { key in
+                    try canonical(key) + ":" + canonical(dictionary[key]!)
+                }).joined(separator: ",") + "}"
+            }
+            if let array = value as? [Any] { return "[" + (try array.map(canonical)).joined(separator: ",") + "]" }
+            if let number = value as? NSNumber,
+               String(cString: number.objCType) == "d" || String(cString: number.objCType) == "f" {
+                guard number.doubleValue.isFinite else { throw OwnerTruthRemoteContractError.invalidInbox("Nonfinite review number") }
+                return String(number.doubleValue).replacingOccurrences(of: ".0e", with: "e")
+            }
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+            return String(decoding: data, as: UTF8.self)
+        }
+        return digest(Data(try canonical(object).utf8))
+    }
+    static func isDigest(_ value: Any?) -> Bool {
+        guard let s = value as? String else { return false }
+        return s.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+    }
+    func permits(commandID: String, rejecting: Bool) -> Bool {
+        commandHash == Self.digest(Data(commandID.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+            && allowedActions.contains(rejecting ? "reject" : "accept") && (rejecting || verified)
+    }
+    init(object: [String: Any], coverage: [String: Any], commandID: String,
+         proposalObject: [String: Any], ownerID: String) throws {
+        func invalid() -> OwnerTruthRemoteContractError { .invalidInbox("Owner review material is incomplete or mismatched") }
+        guard Set(coverage.keys) == Set(["protocol", "digest", "previewCommandIdHash", "materialDigest", "requestIntentDigest"]),
+              coverage["protocol"] as? String == Self.activeReviewProtocol,
+              ["digest", "previewCommandIdHash", "materialDigest", "requestIntentDigest"].allSatisfy({ Self.isDigest(coverage[$0]) }),
+              Set(object.keys) == Set(["schemaVersion", "coverageDigest", "verification", "allowedActions", "lateOwnerTurns"] + (OwnerTruthLiveLocalReviewGate.isEnabled ? ["evidenceTurns"] : [])),
+              object["schemaVersion"] as? String == Self.activeSchemaVersion,
+              let digest = object["coverageDigest"] as? String, digest == coverage["digest"] as? String,
+              let verification = object["verification"] as? String, ["verified", "unverifiable"].contains(verification),
+              let actions = object["allowedActions"] as? [String], actions == (verification == "verified" ? ["accept", "reject"] : ["reject"]),
+              let rawTurns = object["lateOwnerTurns"] as? [[String: Any]],
+              verification == "verified" || rawTurns.isEmpty,
+              try Self.canonicalDigest(object) == coverage["materialDigest"] as? String,
+              let commandHash = coverage["previewCommandIdHash"] as? String,
+              commandHash == Self.digest(Data(commandID.trimmingCharacters(in: .whitespacesAndNewlines).utf8)) else { throw invalid() }
+        var identity = proposalObject
+        identity.removeValue(forKey: "groupProposalId"); identity.removeValue(forKey: "groupProposalHash")
+        identity["ownerSubjectId"] = ownerID
+        guard try Self.canonicalDigest(identity) == proposalObject["groupProposalHash"] as? String else { throw invalid() }
+        var turns: [Turn] = []
+        for raw in rawTurns {
+            guard Set(raw.keys) == Set(["messageId", "clientSequenceNumber", "text"]),
+                  let id = raw["messageId"] as? String, UUID(uuidString: id) != nil,
+                  let sequence = OwnerTruthCandidateEvidenceReference.positiveInt(raw["clientSequenceNumber"]),
+                  let text = raw["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid() }
+            turns.append(Turn(messageID: id, sequence: sequence, text: text))
+        }
+        guard Set(turns.map(\.messageID)).count == turns.count,
+              Set(turns.map(\.sequence)).count == turns.count,
+              turns.map(\.sequence) == turns.map(\.sequence).sorted() else { throw invalid() }
+        func strictPositiveInt(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  !["d", "f"].contains(String(cString: number.objCType)),
+                  number.int64Value > 0, number.int64Value <= Int64(Int.max) else { return nil }
+            return number.intValue
+        }
+        var evidence: [EvidenceTurn] = []
+        if OwnerTruthLiveLocalReviewGate.isEnabled {
+            guard let rawEvidence = object["evidenceTurns"] as? [[String: Any]], !rawEvidence.isEmpty,
+                  let vault = proposalObject["vaultId"] as? String, !vault.isEmpty else { throw invalid() }
+            for raw in rawEvidence {
+                guard Set(raw.keys) == Set(["sessionId", "productSessionId", "generation", "messageId", "clientSequenceNumber", "contentHash"]),
+                      let session = raw["sessionId"] as? String, UUID(uuidString: session) != nil,
+                      let product = raw["productSessionId"] as? String, !product.isEmpty, product.utf8.count <= 128,
+                      product.unicodeScalars.allSatisfy({ scalar in
+                          (65...90).contains(scalar.value) || (97...122).contains(scalar.value)
+                              || (48...57).contains(scalar.value) || "._:-".unicodeScalars.contains(scalar)
+                      }),
+                      let generation = strictPositiveInt(raw["generation"]), generation == 1,
+                      let message = raw["messageId"] as? String, UUID(uuidString: message) != nil,
+                      let sequence = strictPositiveInt(raw["clientSequenceNumber"]),
+                      let hash = raw["contentHash"] as? String, hash.utf8.count == 64, Self.isDigest(hash) else { throw invalid() }
+                evidence.append(EvidenceTurn(sessionID: session.lowercased(), productSessionID: product, generation: generation,
+                    messageID: message.lowercased(), sequence: sequence, contentHash: hash))
+            }
+            guard evidence.allSatisfy({ row in evidence.allSatisfy {
+                      ($0.productSessionID != row.productSessionID || ($0.sessionID == row.sessionID && $0.generation == row.generation))
+                          && ($0.sessionID != row.sessionID || $0.productSessionID == row.productSessionID)
+                  } }),
+                  Set(evidence.map { $0.messageID }).count == evidence.count,
+                  Set(evidence.map { $0.productSessionID + ":" + String($0.sequence) }).count == evidence.count else { throw invalid() }
+        }
+        evidenceTurns = evidence; self.ownerID = ownerID; vaultID = proposalObject["vaultId"] as? String ?? ""
+        coverageDigest = digest; self.commandHash = commandHash; verified = verification == "verified"
+        allowedActions = actions; self.turns = turns
+    }
+}
+
+extension OwnerTruthMemoryChangeSetGroupProposal {
+    mutating func clearOwnerReviewMaterial() { ownerReviewMaterial = nil }
+    mutating func bindOwnerReviewMaterial(_ object: [String: Any], proposalObject: [String: Any], commandID: String, ownerID: String) throws {
+        guard themeBinding != nil, let coverage = proposalObject["reviewCoverage"] as? [String: Any] else {
+            throw OwnerTruthRemoteContractError.invalidInbox("Owner review protocol missing")
+        }
+        ownerReviewMaterial = try OwnerTruthLiveOwnerReviewMaterial(object: object, coverage: coverage,
+            commandID: commandID, proposalObject: proposalObject, ownerID: ownerID)
     }
 }

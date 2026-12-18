@@ -3970,3 +3970,37 @@ final class DialogProviderPCMDrainVerifierTests: XCTestCase {
         XCTAssertTrue(state.played(silence, replyID: reply, generation: generation))
     }
 }
+
+final class EchoPartialAnswerTests: XCTestCase {
+    func testGroundedAnswerSurvivesLaterUnknownAndLegacyFallbackStaysIntact() throws {
+        let partial = "寄给了帮你捡黑板擦的学生。职业未在记忆库中找到。"
+        let ref = ["source": "ownerTruthMemoryProjection", "refId": "confirmed-1", "kind": "memory"]
+        var data: [String: Any] = [
+            "schemaVersion": EchoAnswer.schemaVersion, "answerId": "a-1",
+            "provider": "deepseek", "text": partial, "citations": [ref],
+            "contextVersion": "echo-context-v4-owner",
+        ]
+        let legacy = try XCTUnwrap(EchoAnswer(json: data))
+        XCTAssertTrue(legacy.signalsMemoryGap)
+        data["memoryGrounding"] = [
+            "schemaVersion": EchoMemoryGrounding.schemaVersion, "outcome": "grounded", "handoff": "none",
+        ]
+        let answered = try XCTUnwrap(EchoAnswer(json: data))
+        XCTAssertFalse(answered.signalsMemoryGap)
+        XCTAssertEqual(answered.text, partial)
+        XCTAssertEqual(answered.citations.count, 1)
+        data["text"] = "我还没有从你已确认的记忆中找到这个答案。"
+        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        data["text"] = partial
+        data["contextVersion"] = "echo-context-v2"
+        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        data["contextVersion"] = "echo-context-v4-owner"
+        data["citations"] = []
+        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        data["citations"] = [ref]
+        data["memoryGrounding"] = [
+            "schemaVersion": EchoMemoryGrounding.schemaVersion, "outcome": "gap", "handoff": "ownerInterview",
+        ]
+        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+    }
+}

@@ -273,6 +273,24 @@ final class EchoVoiceLaunchAttempt {
         return didSubmitSDKStart
     }
 
+    var awaitingAudioPreparation: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return terminalReason == nil && deadline.map { now() < $0 } == true && !didSubmitSDKStart
+    }
+
+    fileprivate func noteAudioFailure(_ family: String, status: Int? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard terminalReason == nil, firstErrorFamily == nil else { return }
+        firstFailureStage = .audioActivation
+        firstErrorFamily = family
+        if let status {
+            firstErrorDomain = NSOSStatusErrorDomain
+            firstErrorCode = status
+        }
+    }
+
     func claimPermissionResponse() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -417,7 +435,7 @@ final class EchoVoiceLaunchAttempt {
             "listening", "timeout", "cancelled", "permissionDenied",
             "voiceLaunchTimeout", "accountLeaseInvalid",
             "backendVoiceRuntimeUnavailable", "productSessionMismatch",
-            "liveAudioRouteUnavailable", "audioSessionCoordinatorActivationFailed",
+            "liveAudioRouteUnavailable", "audioSessionCoordinatorActivationFailed", "audioInterruptionDenied",
             "providerCredentialBlocked", "backendVoiceRuntimeRequestFailed",
             "policyDenied", "sdkStartFailed",
         ]
@@ -6384,6 +6402,18 @@ final class EchoLiveMemoryRecoveryService {
 }
 
 final class EchoViewController: UIViewController {
+    #if LIVE_MANAGER_CONTROLLED_SDK
+    // Exercise the provider fallback independently from the default personal route.
+    var forceProviderGroundingForTesting = false
+    #endif
+
+    private var usePersonalLiveRetrieval: Bool {
+        #if LIVE_MANAGER_CONTROLLED_SDK
+        if forceProviderGroundingForTesting { return false }
+        #endif
+        return DialogLiveGroundingPlan.retrievalFirstEnabled
+    }
+
     private static let echoTurnKnowledgeTimeout: TimeInterval = 0.9
 
     private let viewModel: EchoViewModel
@@ -6407,7 +6437,17 @@ final class EchoViewController: UIViewController {
     private let dialogEngineOwnerId = UUID()
     private var echoAccountLease: AccountLease?
     private var dialogEngineBindingHandle: DialogEngineBindingHandle?
-    private var activeVoiceLaunchAttempt: EchoVoiceLaunchAttempt?
+    // A pending configuration belongs to one tap and its original deadline only.
+    private var launchAudioInterrupted = false
+    private var resumeInterruptedLaunch: (() -> Void)?
+    private var activeVoiceLaunchAttempt: EchoVoiceLaunchAttempt? {
+        didSet {
+            if oldValue !== activeVoiceLaunchAttempt {
+                launchAudioInterrupted = false
+                resumeInterruptedLaunch = nil
+            }
+        }
+    }
     #if DEBUG
     private var voiceLaunchTimeoutForTesting: TimeInterval?
     private var voiceLaunchClockForTesting: (() -> TimeInterval)?
@@ -10533,15 +10573,19 @@ final class EchoViewController: UIViewController {
         priority: AudioOwnerLeasePriority,
         reason: String
     ) -> Bool {
+        let launch = owner == .echoCapture ? activeVoiceLaunchAttempt : nil
         guard let scope = currentEchoAudioOwnerLeaseScope() else {
+            launch?.noteAudioFailure("audioScopeMissing")
             releaseEchoAudioOwnerLease(reason: "missingScope:\(reason)")
             return false
         }
 
+        var failure: AudioActivationFailure?
         let result = audioSessionCoordinator.acquire(
             owner,
             priority: priority,
-            scope: scope
+            scope: scope,
+            failure: &failure
         )
         let accepted: Bool
         switch result {
@@ -10549,10 +10593,17 @@ final class EchoViewController: UIViewController {
             activeEchoAudioOwnerLease = lease
             accepted = true
         case let .activationFailed(_, active, _):
-            activeEchoAudioOwnerLease = active
+            // Rollback can restore a different controller's lease. Never adopt it.
+            if activeEchoAudioOwnerLease?.leaseId != active?.leaseId {
+                activeEchoAudioOwnerLease = nil
+            }
+            launch?.noteAudioFailure(failure?.operation.rawValue ?? "audioDriver", status: failure?.status)
             accepted = false
-        case .deniedByActiveOwner, .deniedStaleGeneration,
-                .released, .ignoredStaleRelease, .deactivationFailed,
+        case .deniedByActiveOwner, .deniedStaleGeneration:
+            launch?.noteAudioFailure(result.diagnosticCode)
+            activeEchoAudioOwnerLease = nil
+            accepted = false
+        case .released, .ignoredStaleRelease, .deactivationFailed,
                 .ignoredStaleEvent, .ignoredNotInterrupted:
             activeEchoAudioOwnerLease = nil
             accepted = false
@@ -10642,9 +10693,11 @@ final class EchoViewController: UIViewController {
             .echoCapture,
             priority: .echoCapture,
             reason: reason
-        ), let lease = activeEchoAudioOwnerLease,
-           lease.owner == .echoCapture,
-           DialogEngineManager.shared.adoptExternallyManagedAudioSessionLease(lease) else {
+        ) else { return false }
+        guard let lease = activeEchoAudioOwnerLease,
+              lease.owner == .echoCapture,
+              DialogEngineManager.shared.adoptExternallyManagedAudioSessionLease(lease) else {
+            activeVoiceLaunchAttempt?.noteAudioFailure("audioLeaseHandoff")
             releaseEchoAudioOwnerLease(
                 expectedOwner: .echoCapture,
                 reason: "dialogEngineLeaseRejected:\(reason)"
@@ -10670,19 +10723,40 @@ final class EchoViewController: UIViewController {
     }
 
     @objc private func echoAudioSessionInterrupted(_ notification: Notification) {
-        guard let activeLease = activeEchoAudioOwnerLease,
-              let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+        guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
             return
         }
 
+        let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+        if let attempt = activeVoiceLaunchAttempt, attempt.awaitingAudioPreparation,
+           activeEchoAudioOwnerLease == nil || launchAudioInterrupted {
+            switch type {
+            case .began:
+                launchAudioInterrupted = true
+            case .ended:
+                guard launchAudioInterrupted else { return }
+                launchAudioInterrupted = false
+                let resume = resumeInterruptedLaunch
+                resumeInterruptedLaunch = nil
+                guard options.contains(.shouldResume), activeEchoAudioOwnerLease == nil,
+                      !isSuspendedByAppLifecycle, UIApplication.shared.applicationState == .active else {
+                    attempt.noteAudioFailure("audioInterruptionDenied")
+                    handleBlockedRealtimeVoice(reason: "audioInterruptionDenied", launchAttempt: attempt)
+                    return
+                }
+                resume?()
+            @unknown default: break
+            }
+            return
+        }
+        guard let activeLease = activeEchoAudioOwnerLease else { return }
         let result: AudioSessionCoordinatorResult
         switch type {
         case .began:
             result = audioSessionCoordinator.interrupt(activeLease)
         case .ended:
-            let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
             guard options.contains(.shouldResume) else {
                 PrivacySafeDiagnostics.log(
                     subsystem: "AudioOwnerLease",
@@ -14024,7 +14098,7 @@ final class EchoViewController: UIViewController {
     /// Live. Production Live answers in the native sessionSnapshot session and
     /// returns before this method from `onASRResult`.
     private func requestLiveEchoAnswer(
-        question: String,
+        question: String, sealed: LiveSealedQuestion? = nil,
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
         accountLease: AccountLease
@@ -14037,6 +14111,10 @@ final class EchoViewController: UIViewController {
             accountLease: accountLease
         )
 
+        if let sealed {
+            guard case .ownerPrivate = routeDecision.route, context.isSelfAssistant,
+                  DialogEngineManager.shared.claimSealedQuestion(sealed, playback: false) else { return }
+        }
         switch routeDecision.route {
         case .ownerPrivate, .familyFormalRead:
             guard let expectedIdentity = echoKnowledgeContextIdentity(for: context) else {
@@ -14048,9 +14126,20 @@ final class EchoViewController: UIViewController {
                 isVisible: true,
                 accessibilityIdentifier: "echoLiveBackendAnswerLoading"
             )
-            let recentTurns = recentEchoConversation.startUserTurn(question)
-            let productSessionID = recentEchoConversation.productSessionID
-            let clientTurnID = UUID().uuidString
+            let recentTurns = sealed == nil ? recentEchoConversation.startUserTurn(question) : []
+            let productSessionID = sealed?.operation.uuidString ?? recentEchoConversation.productSessionID
+            let clientTurnID = sealed?.requestID.uuidString ?? UUID().uuidString
+            let liveOwner = sealed.map { question in
+                DreamJourneyBackendClient.LiveOwnerAnswerScope(lease: accountLease) { [weak self] in
+                    guard let self, self.scopedActiveLiveAudioRoute == .volcengineLocalTTS,
+                          self.validateEchoAccountLease(at: .request, expected: accountLease, reason: "liveAnswerSend"),
+                          self.isCurrentDigitalHumanLifecycleToken(lifecycleToken, reason: "liveAnswerSend"),
+                          DialogEngineManager.shared.isCurrentSealedQuestion(question) else { return false }
+                    let current = DigitalHumanContextStore.shared.current
+                    return current.isSelfAssistant && self.echoKnowledgeContextIdentity(for: current) == expectedIdentity
+                        && self.echoV4IdentityRouteDecision(for: current, accountLease: accountLease).route == .ownerPrivate
+                }
+            }
             DreamJourneyBackendClient.shared.requestEchoAnswer(
                 userId: expectedIdentity.userId,
                 query: question,
@@ -14061,7 +14150,8 @@ final class EchoViewController: UIViewController {
                 viewerFamilyMemberID: context.isSelfAssistant ? nil : context.ownerId,
                 recentTurns: recentTurns,
                 productSessionID: productSessionID,
-                clientTurnID: clientTurnID
+                clientTurnID: clientTurnID,
+                liveOwner: liveOwner
             ) { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self,
@@ -14078,6 +14168,10 @@ final class EchoViewController: UIViewController {
                             for: DigitalHumanContextStore.shared.current
                           ) == expectedIdentity else {
                         return
+                    }
+                    if let sealed {
+                        guard DialogEngineManager.shared.isCurrentSealedQuestion(sealed),
+                              self.scopedActiveLiveAudioRoute == .volcengineLocalTTS else { return }
                     }
                     switch result {
                     case .success(let answer):
@@ -14101,7 +14195,7 @@ final class EchoViewController: UIViewController {
                             turnID: turnID,
                             lifecycleToken: lifecycleToken,
                             accountLease: accountLease,
-                            source: "backendEchoAnswer"
+                            source: "backendEchoAnswer", sealed: sealed
                         )
                         PrivacySafeDiagnostics.log(
                             subsystem: "Echo",
@@ -14117,7 +14211,18 @@ final class EchoViewController: UIViewController {
                             ],
                             correlations: ["turn": turnID]
                         )
-                    case .failure:
+                    case .failure(let error):
+                        if sealed != nil {
+                            let category: String
+                            switch error as? DreamJourneyBackendClient.ClientError {
+                            case .featurePolicyDenied: category = "featurePolicyDenied"
+                            case .accountScopeChanged: category = "accountScopeChanged"
+                            case .recoveryAccessDenied: category = "recoveryAccessDenied"
+                            default: category = "requestOrResponse"
+                            }
+                            PrivacySafeDiagnostics.log(subsystem: "Echo", event: "liveAnswerFailed",
+                                states: ["category": category], correlations: ["turn": turnID])
+                        }
                         self.failLiveEchoAnswer(
                             message: "回响连接失败，请稍后重试",
                             lifecycleToken: lifecycleToken
@@ -14202,7 +14307,7 @@ final class EchoViewController: UIViewController {
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
         accountLease: AccountLease,
-        source: String
+        source: String, sealed: LiveSealedQuestion? = nil
     ) {
         let replyText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !replyText.isEmpty,
@@ -14264,9 +14369,9 @@ final class EchoViewController: UIViewController {
             return
         }
 
-        pendingAIText = replyText
+        pendingAIText = sealed == nil ? replyText : nil
         guard DialogEngineManager.shared.submitLiveAnswerText(
-            replyText,
+            replyText, question: sealed,
             traceID: traceID,
             source: source
         ) else {
@@ -14283,7 +14388,7 @@ final class EchoViewController: UIViewController {
             lifecycleToken: lifecycleToken,
             answerCharacterCount: replyText.count
         )
-        recentEchoConversation.appendAssistantTurn(replyText)
+        if sealed == nil { recentEchoConversation.appendAssistantTurn(replyText) }
         renderVoiceStatus(
             text: "正在回响",
             isVisible: true,
@@ -17089,15 +17194,7 @@ final class EchoViewController: UIViewController {
         let viewerFamilyMemberID = context.isSelfAssistant
             ? nil
             : context.ownerId
-        realtimeVoiceClient.fetchRealtimeVoiceConfig(
-            userId: accountLease.subjectId,
-            purpose: "echoLive",
-            personaScope: personaScope,
-            targetPersonaId: targetPersonaId,
-            viewerFamilyMemberID: viewerFamilyMemberID,
-            clientSessionId: liveProductSessionID,
-            launchAttempt: launchAttempt
-        ) { [weak self] result in
+        let applyConfig: (Result<RealtimeVoiceRuntimeConfig, Error>) -> Void = { [weak self] result in
             guard let self = self else { return }
             guard self.activeVoiceLaunchAttempt === launchAttempt else { return }
             guard launchAttempt.isActive else {
@@ -17120,6 +17217,11 @@ final class EchoViewController: UIViewController {
             }
             switch result {
             case .success(let runtimeConfig):
+                guard !self.isSuspendedByAppLifecycle, UIApplication.shared.applicationState == .active else {
+                    launchAttempt.noteAudioFailure("audioNotForeground")
+                    self.handleBlockedRealtimeVoice(reason: "audioInterruptionDenied", launchAttempt: launchAttempt)
+                    return
+                }
                 launchAttempt.note(.sdkConfigure)
                 #if DEBUG
                 let sdkConfigured = self.voiceSDKConfigureForTesting?(runtimeConfig)
@@ -17182,7 +17284,10 @@ final class EchoViewController: UIViewController {
                         productSessionID: resolvedProductSessionID
                     )
                     #endif
-                    let groundingPlan = DialogLiveGroundingPlan.sessionSnapshot
+                    let groundingPlan = DialogLiveGroundingPlan.forLive(
+                        personal: context.isSelfAssistant && self.currentCanonicalTranscriptIngress() != nil,
+                        localPlayer: self.scopedActiveLiveAudioRoute == .volcengineLocalTTS,
+                        enabled: self.usePersonalLiveRetrieval)
                     launchAttempt.note(.sdkStart)
                     #if DEBUG
                     if let voiceSDKStartForTesting = self.voiceSDKStartForTesting {
@@ -17251,6 +17356,24 @@ final class EchoViewController: UIViewController {
                     error: error
                 )
             }
+        }
+        realtimeVoiceClient.fetchRealtimeVoiceConfig(
+            userId: accountLease.subjectId,
+            purpose: "echoLive",
+            personaScope: personaScope,
+            targetPersonaId: targetPersonaId,
+            viewerFamilyMemberID: viewerFamilyMemberID,
+            clientSessionId: liveProductSessionID,
+            launchAttempt: launchAttempt
+        ) { [weak self] result in
+            guard let self, self.activeVoiceLaunchAttempt === launchAttempt else { return }
+            if case .success = result, self.launchAudioInterrupted, launchAttempt.isActive {
+                // Reuse this response. Revalidate account, lifecycle and budget on resume.
+                guard self.resumeInterruptedLaunch == nil else { return }
+                self.resumeInterruptedLaunch = { applyConfig(result) }
+                return
+            }
+            applyConfig(result)
         }
     }
 
@@ -17347,6 +17470,8 @@ final class EchoViewController: UIViewController {
         let displayText: String
         if reason == "voiceLaunchTimeout" {
             displayText = "语音启动超时，请稍后重试"
+        } else if reason == "audioInterruptionDenied" || reason == "audioSessionCoordinatorActivationFailed" {
+            displayText = "音频暂时无法启动，请稍后再试"
         } else if let clientError = error as? DreamJourneyBackendClient.ClientError {
             switch clientError {
             case .featurePolicyDenied, .recoveryAccessDenied:
@@ -17694,13 +17819,57 @@ extension EchoViewController: DialogEngineDelegate {
         }
     }
 
+    // This callback only updates the optional per-question context path. The
+    // existing ASR callback continues to own UI, safety and transcript behavior.
+    func onLiveContextASR(text: String, isFinal: Bool, questionID: String?,
+                          engineGeneration: UUID, operationID: UUID, turnSequence: Int?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.validateEchoAccountLease(at: .ui, reason: "liveContextASR"),
+                  !self.isLiveFarewellActive,
+                  self.activeVoiceInteractionToken(reason: "liveContextASR") != nil else { return }
+            DialogEngineManager.shared.observeLiveContextASR(text, isFinal: isFinal,
+                questionID: questionID, engineGeneration: engineGeneration,
+                turnSequence: turnSequence, operationID: operationID)
+        }
+    }
+
     func onASRResult(text: String, isFinal: Bool) {
+        // Interim activity still drives the idle timer. A final is dispatched
+        // only from the registered, sealed owner event on this route.
+        if isFinal && DialogEngineManager.shared.isRetrievalFirstLive { return }
+        receiveVoiceInput(text: text, isFinal: isFinal, sealed: nil)
+    }
+
+    func onUnverifiedLiveQuestion() {
+        // This callback runs on the same main queue as the validated SDK event.
+        guard isUserControlledLiveSessionOpen, !isLiveFarewellActive,
+              DialogEngineManager.shared.isRetrievalFirstLive,
+              validateEchoAccountLease(at: .ui, reason: "unverifiedLiveQuestion"),
+              !viewModel.isNeutralSafetyMode else { return }
+        recoveryUserUtteranceActive = false
+        liveLimitAwaitingReply = false
+        armLiveUserInactivityTimeout(reason: "unverifiedLiveQuestion")
+        renderVoiceStatus(text: "刚才这句没核对清楚，请再说一次", isVisible: true,
+                          accessibilityIdentifier: "echoLiveQuestionUnverified")
+    }
+
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion) {
+        receiveVoiceInput(text: question.text, isFinal: true, sealed: question)
+    }
+
+    private func receiveVoiceInput(text: String, isFinal: Bool, sealed: LiveSealedQuestion?) {
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   self.validateEchoAccountLease(at: .ui, reason: "asrFinal"),
                   !self.isLiveFarewellActive,
                   let lifecycleToken = self.activeVoiceInteractionToken(reason: "asrFinal"),
                   let accountLease = self.echoAccountLease else { return }
+            if let sealed {
+                guard DialogEngineManager.shared.isCurrentSealedQuestion(sealed),
+                      self.scopedActiveLiveAudioRoute == .volcengineLocalTTS,
+                      DigitalHumanContextStore.shared.current.isSelfAssistant else { return }
+            } else if isFinal && DialogEngineManager.shared.isRetrievalFirstLive { return }
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 self.liveSessionLimit.progress(now: ProcessInfo.processInfo.systemUptime)
                 self.liveLimitAwaitingReply = true
@@ -17736,7 +17905,7 @@ extension EchoViewController: DialogEngineDelegate {
             // complete a valid ASR turn while that UI state rejects a second
             // turn, but the complete Live conversation must still enter the
             // V4 interview and pending-memory pipeline.
-            if DialogEngineManager.shared.answerAuthority != .provider {
+            if sealed == nil && DialogEngineManager.shared.answerAuthority != .provider {
                 self.captureLiveOwnerTurn(text)
             }
             if !DialogLiveAnswerDispatchPolicy.shouldRequestBackendAnswer(
@@ -17787,7 +17956,7 @@ extension EchoViewController: DialogEngineDelegate {
                 self.beginDelayedReplyWait()
             } else {
                 self.requestLiveEchoAnswer(
-                    question: text,
+                    question: text, sealed: sealed,
                     turnID: turnID,
                     lifecycleToken: lifecycleToken,
                     accountLease: accountLease
@@ -17811,7 +17980,7 @@ extension EchoViewController: DialogEngineDelegate {
             // Keep assistant context for the Live organizer even when the
             // legacy presentation state has already advanced. Assistant turns
             // remain context-only and can never become Owner evidence.
-            if DialogEngineManager.shared.answerAuthority != .provider {
+            if DialogEngineManager.shared.answerAuthority != .provider && !DialogEngineManager.shared.isRetrievalFirstLive {
                 self.captureLiveAssistantTurn(text)
             }
             guard self.viewModel.receiveAIReply(text) else {
@@ -18306,6 +18475,10 @@ extension EchoViewController {
         voiceSDKStartForTesting = startSDK
         voiceAudioPreparationForTesting = prepareAudio
         skipVoiceLaunchMemoryCaptureForTesting = !capturesMemory
+    }
+
+    func setAudioCoordinatorForLaunchTesting(_ coordinator: AudioSessionCoordinator) {
+        audioSessionCoordinator = coordinator
     }
 
     func setVoiceLaunchDiagnosticStoreForTesting(_ store: EchoVoiceLaunchDiagnosticStore?) {

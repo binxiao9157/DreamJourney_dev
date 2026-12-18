@@ -7081,7 +7081,8 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        refreshThemes()
+        let context = synchronizeLiveReviewContext()
+        if context.allowed { refreshThemes() }
         navigationController?.setNavigationBarHidden(false, animated: animated)
         navigationController?.navigationBar.tintColor = DJDesignTokens.Color.textPrimary
         navigationController?.navigationBar.titleTextAttributes = [
@@ -7089,7 +7090,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             .font: DJDesignTokens.Font.title(18),
         ]
         if hasAppearedOnce {
-            useCase.resumePendingReviewResultIfNeeded()
+            if !context.refreshed { useCase.resumePendingReviewResultIfNeeded() }
         } else {
             hasAppearedOnce = true
         }
@@ -7202,6 +7203,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
                 guard let self else { return }
                 self.reviewContextGeneration &+= 1
                 self.accountLease = successor
+                if OwnerTruthLiveReviewCoverageGate.isEnabled { self.clearLiveThemes() }
                 self.cachedRelatedGroupReviewUseCase?.invalidate()
                 self.cachedRelatedGroupReviewUseCase = nil
                 self.relatedGroupRequestID = nil
@@ -7231,9 +7233,13 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
                 }
             }
         }
-        useCase.onGroupPendingRecoveryStateChange = { [weak self] _ in
+        useCase.onGroupPendingRecoveryStateChange = { [weak self] recovery in
             let apply = { [weak self] in
                 guard let self else { return }
+                if OwnerTruthLiveConfirmationGate.isEnabled, recovery == .refreshing {
+                    self.themes.removeAll(where: self.matchesVerifiedGroup)
+                    self.relatedGroupNotice = nil
+                }
                 self.render(self.useCase.viewState)
             }
             Thread.isMainThread ? apply() : DispatchQueue.main.async(execute: apply)
@@ -7331,6 +7337,18 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
     private func formalMemoryNoticeText(
         for state: OwnerTruthCandidateInboxViewState
     ) -> String? {
+        if OwnerTruthLiveConfirmationGate.isEnabled {
+            guard useCase.groupPendingRecoveryState == .none else { return nil }
+            if state.phase == .ready || state.phase == .empty,
+               accountLeaseRuntime.validate(accountLease, at: .commit).allowed {
+                switch useCase.verifiedGroup?.decision {
+                case .saved: return "已核实上次选择，已保存到正式记忆。"
+                case .declined: return "已核实上次选择，未保存。"
+                case .mixed: return "上次审核已完成，详情可查看审核记录。"
+                case nil: break
+                }
+            }
+        }
         if let relatedGroupNotice {
             return relatedGroupNotice
         }
@@ -7347,6 +7365,16 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
 
     private func emptyText(for state: OwnerTruthCandidateInboxViewState) -> String? {
         guard state.items.isEmpty else { return nil }
+        if OwnerTruthLiveConfirmationGate.isEnabled {
+            switch useCase.groupPendingRecoveryState {
+            case .checking, .refreshing: return nil
+            case .unresolved:
+                return "请稍后点「核实结果」。只会查询上次的结果，不会再次提交。"
+            case .blocked:
+                return "请检查当前账号，稍后点「核实结果」。"
+            case .none: break
+            }
+        }
         switch state.phase {
         case .empty:
             return sourceIDFilter == nil
@@ -7423,20 +7451,47 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         }
     }
 
+    // A list fetched before the decision may arrive on either side of the receipt lookup.
+    private func matchesVerifiedGroup(_ theme: OwnerTruthLiveTheme) -> Bool {
+        useCase.isResolvedLiveTheme(theme)
+    }
+
+    private func clearLiveThemes() {
+        themeRequestID = nil
+        themes = []
+        themeCursor = nil
+        tableView.reloadData()
+    }
+
+    private func synchronizeLiveReviewContext() -> (allowed: Bool, refreshed: Bool) {
+        let context = useCase.synchronizeLiveReviewContextIfNeeded()
+        if !context.allowed { clearLiveThemes() }
+        return context
+    }
+
     private func refreshThemes(after: String? = nil) {
         guard themesEnabled, let client = candidateClient as? OwnerTruthLiveThemeClient,
               qaGateEnabled(), accountLeaseRuntime.validate(accountLease, at: .request).allowed else {
-            themes = []; themeCursor = nil; tableView.reloadData(); return
+            clearLiveThemes(); return
         }
         let request = UUID(), lease = accountLease; themeRequestID = request
         client.fetchOwnerTruthLiveThemes(lease: lease, after: after) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self, self.themeRequestID == request,
-                      self.accountLeaseRuntime.validate(lease, at: .commit).allowed else { return }
+                guard let self, self.themeRequestID == request else { return }
+                let validation = self.accountLeaseRuntime.validate(lease, at: .commit)
+                if OwnerTruthLiveReviewCoverageGate.isEnabled {
+                    guard self.qaGateEnabled(), validation.allowed, !validation.sessionRotated else {
+                        self.clearLiveThemes(); return
+                    }
+                } else if !validation.allowed { return }
                 self.themeRequestID = nil
                 switch result {
                 case .success(let page):
-                    let visible = page.themes.filter { self.sourceIDFilter == nil || $0.sourceID == self.sourceIDFilter || $0.members.contains(where: { $0.sourceID == self.sourceIDFilter }) }
+                    let visible = page.themes.filter { theme in
+                        guard !self.matchesVerifiedGroup(theme) else { return false }
+                        return self.sourceIDFilter == nil || theme.sourceID == self.sourceIDFilter
+                            || theme.members.contains(where: { $0.sourceID == self.sourceIDFilter })
+                    }
                     if after == nil { self.themes = visible }
                     else { self.themes += visible.filter { value in !self.themes.contains { $0.binding.topicId == value.binding.topicId } } }
                     self.themeCursor = page.nextCursor
@@ -7450,8 +7505,10 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
     }
 
     @objc private func refreshTapped() {
+        let context = synchronizeLiveReviewContext()
+        guard context.allowed else { return }
         refreshThemes()
-        useCase.send(.refresh)
+        if !context.refreshed { useCase.send(.refresh) }
     }
 
     @objc private func verifyPendingGroupResultTapped() {
@@ -8314,8 +8371,15 @@ extension OwnerTruthCandidateInboxViewController: UITableViewDataSource, UITable
             guard !isSelectingBatch, !isSelectingRelatedGroup else { return }
             if indexPath.row == themes.count { if let cursor = themeCursor { refreshThemes(after: cursor) }; return }
             guard themes.indices.contains(indexPath.row), let client = candidateClient as? OwnerTruthLiveThemeClient else { return }
-            let controller = OwnerTruthLiveThemeDetailViewController(theme: themes[indexPath.row], lease: accountLease,
+            let theme = themes[indexPath.row], generation = reviewContextGeneration
+            let controller = OwnerTruthLiveThemeDetailViewController(theme: theme, lease: accountLease,
                 client: client, runtime: accountLeaseRuntime, pending: pendingResultStore)
+            controller.onVerifiedCompletion = { [weak self] record, commit in
+                guard let self, generation == self.reviewContextGeneration,
+                      self.useCase.recordVerifiedLiveThemeCompletion(commit, record: record, theme: theme) else { return }
+                self.themes.removeAll(where: self.matchesVerifiedGroup)
+                self.render(self.useCase.viewState)
+            }
             controller.onCompleted = { [weak self] in self?.refreshThemes(); self?.useCase.send(.refresh) }
             navigationController?.pushViewController(controller, animated: true); return
         }
@@ -21007,9 +21071,15 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
     private let rejectButton = UIButton(type: .system)
     private var editingFields = false
     private var busy = false
+    private var retiredAfterCredentialRotation = false
+    private var previewGeneration: UInt64 = 0
+    private var previewAwaitingResponse = false
+    private var presentedCommandID: String?
     private var unresolved = false
     private var staleDraft = false
     var onCompleted: (() -> Void)?
+    var onVerifiedCompletion: ((OwnerTruthMemoryChangeSetGroupPendingResultRecord,
+        OwnerTruthMemoryChangeSetGroupCommitResult) -> Void)?
     init(theme: OwnerTruthLiveTheme, lease: AccountLease, client: OwnerTruthLiveThemeClient,
          runtime: AccountLeaseRuntimePort, pending: OwnerTruthCandidateReviewPendingResultStoring,
          drafts: OwnerTruthCandidateEditDraftStore = .shared) {
@@ -21075,13 +21145,39 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         do { unresolved = !(try pending.groupRecords(subjectID: lease.subjectId, vaultID: lease.vaultId)).isEmpty }
         catch { unresolved = true }
         if unresolved { notice.text = "上次确认结果尚未核实，请返回列表核实后继续。" }
+        if OwnerTruthLiveReviewCoverageGate.isEnabled {
+            NotificationCenter.default.addObserver(self, selector: #selector(retireUnsentPreview), name: UIApplication.willResignActiveNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(retireUnsentPreview), name: .djAccountLifecycleWillTeardown, object: nil)
+        }
         updateControls()
     }
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        // Presenting the owner sheet is not a navigation exit. Only retire an
+        // unsubmitted preview when this detail actually leaves its container.
+        if isMovingFromParent || isBeingDismissed || navigationController?.isBeingDismissed == true {
+            retireUnsentPreview()
+        }
+    }
+    private func previewAuthorityIsCurrent() -> Bool {
+        // A read-only snapshot check avoids recording a validation on every display refresh.
+        runtime.capture(forSubjectId: lease.subjectId) == lease && UIApplication.shared.applicationState == .active
+    }
+    @objc private func retireUnsentPreview() {
+        guard OwnerTruthLiveReviewCoverageGate.isEnabled else { return }
+        previewGeneration &+= 1
+        guard previewAwaitingResponse || presentedCommandID != nil else { return }
+        previewAwaitingResponse = false; presentedCommandID = nil; busy = false
+        if let review = (presentedViewController as? UINavigationController)?.topViewController as? OwnerTruthLiveOwnerReviewViewController { review.retireSensitivePreview() }
+        notice.text = "本次核对已暂停，请返回后重新预览。你的编辑仍保留。"
+        updateControls()
+    }
+    deinit { NotificationCenter.default.removeObserver(self) }
     private func addLabel(_ text: String, font: UIFont) {
         let label = UILabel(); label.text = text; label.numberOfLines = 0; label.font = font; label.textColor = DJDesignTokens.Color.textPrimary; stack.addArrangedSubview(label)
     }
     private func updateControls() {
-        let allowed = runtime.validate(lease, at: .commit).allowed && !busy && !unresolved && !staleDraft
+        let allowed = runtime.validate(lease, at: .commit).allowed && !busy && !unresolved && !staleDraft && !retiredAfterCredentialRotation
         confirmButton.isEnabled = allowed; rejectButton.isEnabled = allowed; editButton.isEnabled = allowed
         fields.values.forEach { $0.isEditable = allowed }
     }
@@ -21089,11 +21185,13 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         editingFields.toggle(); fields.values.forEach { $0.isHidden = !editingFields }
     }
     @objc private func useNewVersion() {
-        guard !busy, let old = draft else { return }
+        guard !busy, let old = draft,
+              !OwnerTruthLiveConfirmationGate.isEnabled || (!unresolved && runtime.validate(lease, at: .commit).allowed) else { return }
         let alert = UIAlertController(title: "使用新版本", message: "旧编辑不会自动覆盖新补充。确认后清除旧编辑草稿，你可以重新编辑上面展示的新版本。", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "继续核对", style: .cancel))
         alert.addAction(UIAlertAction(title: "使用新版本", style: .destructive) { [weak self] _ in
-            guard let self, self.runtime.validate(self.lease, at: .commit).allowed else { return }
+            guard let self, self.runtime.validate(self.lease, at: .commit).allowed,
+                      !OwnerTruthLiveConfirmationGate.isEnabled || !self.unresolved else { return }
             do {
                 try self.drafts.discard(candidateID: self.theme.binding.topicId, expectedEditRevision: old.editRevision, for: self.lease)
                 self.draft = nil; self.staleDraft = false; self.notice.text = "请核对新版本后确认。"; self.updateControls()
@@ -21101,7 +21199,8 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         }); present(alert, animated: true)
     }
     @objc private func mergeOldEdits() {
-        guard staleDraft, !busy, let old = draft else { return }
+        guard staleDraft, !busy, let old = draft,
+              !OwnerTruthLiveConfirmationGate.isEnabled || (!unresolved && runtime.validate(lease, at: .commit).allowed) else { return }
         do {
             let values = try JSONDecoder().decode([String: String].self, from: Data(old.primaryValue.utf8))
             let currentIDs = Set(theme.members.map(\.atomID))
@@ -21114,7 +21213,8 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
             let alert = UIAlertController(title: "合并编辑与新补充", message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "继续核对", style: .cancel))
             alert.addAction(UIAlertAction(title: "合并到编辑草稿", style: .default) { [weak self] _ in
-                guard let self, self.runtime.validate(self.lease, at: .commit).allowed else { return }
+                guard let self, self.runtime.validate(self.lease, at: .commit).allowed,
+                      !OwnerTruthLiveConfirmationGate.isEnabled || !self.unresolved else { return }
                 do {
                     self.draft = try self.drafts.mergeOntoProposal(candidateID: self.theme.binding.topicId,
                         baseProposalVersion: self.theme.binding.version, baseContentHash: self.theme.binding.proposalHash,
@@ -21133,7 +21233,8 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         })
     }
     func textViewDidChange(_ textView: UITextView) {
-        guard !staleDraft, !busy, runtime.validate(lease, at: .commit).allowed else { return }
+        guard !staleDraft, !busy, runtime.validate(lease, at: .commit).allowed,
+              !OwnerTruthLiveConfirmationGate.isEnabled || !unresolved else { return }
         do {
             let data = try JSONEncoder().encode(editedValues())
             draft = try drafts.save(candidateID: theme.binding.topicId, baseProposalVersion: theme.binding.version,
@@ -21145,24 +21246,77 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
     @objc private func previewAccept() { preview(rejecting: false) }
     @objc private func previewReject() { preview(rejecting: true) }
     private func preview(rejecting: Bool) {
-        guard !busy, !unresolved, !staleDraft, runtime.validate(lease, at: .request).allowed else { return }
+        guard !busy, !unresolved, !staleDraft, !retiredAfterCredentialRotation, runtime.validate(lease, at: .request).allowed else { return }
+        if OwnerTruthLiveReviewCoverageGate.isEnabled, !previewAuthorityIsCurrent() {
+            notice.text = "当前核对身份或页面状态已变化，请返回后重新打开。"; return
+        }
+        previewGeneration &+= 1
+        let generation = previewGeneration
         let edits = rejecting ? [:] : editedValues()
         guard edits.values.allSatisfy({ !$0.isEmpty && $0.count <= 4000 }) else { notice.text = "编辑内容不能为空或超过 4000 字。"; return }
         let commandID = UUID().uuidString.lowercased()
+        previewAwaitingResponse = true
         busy = true; updateControls(); notice.text = "正在核对最新版本…"
         client.previewOwnerTruthLiveTheme(lease: lease, theme: theme, commandID: commandID, edits: edits, rejecting: rejecting) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.runtime.validate(self.lease, at: .commit).allowed else { return }
+                if OwnerTruthLiveReviewCoverageGate.isEnabled,
+                   (generation != self.previewGeneration || !self.previewAuthorityIsCurrent()
+                    || self.viewIfLoaded?.window == nil || self.navigationController?.topViewController !== self) {
+                    if generation == self.previewGeneration { self.retireUnsentPreview() }
+                    return
+                }
+                self.previewAwaitingResponse = false
                 switch result {
                 case .failure:
                     self.busy = false; self.notice.text = "暂不能确认。内容可能已有更新，请返回刷新；你的编辑仍保留。"; self.updateControls()
                 case .success(let proposal):
-                    guard proposal.reviewability == .reviewable else {
+                    guard proposal.reviewability == .reviewable,
+                          !OwnerTruthLiveConfirmationGate.isEnabled || OwnerTruthLiveConfirmationContract.previewMatches(
+                            proposal, theme: self.theme, edits: edits, rejecting: rejecting) else {
                         self.busy = false; self.notice.text = "确认信息不完整，暂不能提交。"; self.updateControls(); return
+                    }
+                    if OwnerTruthLiveReviewCoverageGate.isEnabled {
+                        guard let material = proposal.ownerReviewMaterial else {
+                            self.busy = false; self.notice.text = "无法核对本次确认范围，请返回后重新打开。"; self.updateControls(); return
+                        }
+                        let local = OwnerTruthLiveLocalReviewGate.isEnabled
+                            ? OwnerTruthInterviewLiveTurnOutboxStore.shared.localRecognitionReview(for: self.lease, material: material)
+                            : nil
+                        if let local, !local.canReject && !local.canSave {
+                            self.busy = false
+                            self.notice.text = "暂时无法核对本机记录，请稍后重新预览。你的编辑仍保留。"
+                            self.updateControls()
+                            return
+                        }
+                        self.presentedCommandID = commandID
+                        let review = OwnerTruthLiveOwnerReviewViewController(
+                            originalText: Self.confirmationText(theme: self.theme, edits: edits, proposal: proposal),
+                            material: material, rejecting: rejecting, localReview: local,
+                            canRead: { [weak self] in guard let self else { return false }; return generation == self.previewGeneration && self.previewAuthorityIsCurrent() },
+                            cancel: { [weak self] in
+                                guard let self, self.consumePreview(commandID) else { return }
+                                self.busy = false; self.updateControls()
+                            }, choose: { [weak self] in
+                                self?.submit(commandID: commandID, edits: edits, rejecting: rejecting,
+                                             proposal: proposal, localReview: local)
+                            }, rejectInstead: { [weak self] in
+                                guard let self, self.consumePreview(commandID) else { return }
+                                self.busy = false; self.updateControls(); self.preview(rejecting: true)
+                            })
+                        let navigation = UINavigationController(rootViewController: review)
+                        navigation.isModalInPresentation = true
+                        self.present(navigation, animated: true)
+                        return
                     }
                     let body = rejecting ? "这条待确认记忆将移出列表。" : Self.confirmationText(theme: self.theme, edits: edits, proposal: proposal)
                     let alert = UIAlertController(title: rejecting ? "不保存这条记忆？" : "确认保存以下内容？", message: body, preferredStyle: .alert)
-                    alert.addAction(UIAlertAction(title: "返回编辑", style: .cancel) { [weak self] _ in self?.busy = false; self?.updateControls() })
+                    if OwnerTruthLiveConfirmationGate.isEnabled { self.presentedCommandID = commandID }
+                    alert.addAction(UIAlertAction(title: "返回编辑", style: .cancel) { [weak self] _ in
+                        guard let self, self.consumePreview(commandID) else { return }
+                        self.busy = false
+                        self.updateControls()
+                    })
                     alert.addAction(UIAlertAction(title: rejecting ? "不保存" : "确认保存", style: rejecting ? .destructive : .default) { [weak self] _ in
                         self?.submit(commandID: commandID, edits: edits, rejecting: rejecting, proposal: proposal)
                     }); self.present(alert, animated: true)
@@ -21189,28 +21343,204 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         return (statements + changes).joined(separator: "\n\n")
     }
 
-    private func submit(commandID: String, edits: [String: String], rejecting: Bool, proposal: OwnerTruthMemoryChangeSetGroupProposal) {
-        guard runtime.validate(lease, at: .request).allowed, let vault = OwnerTruthVaultID(lease.vaultId) else { busy = false; updateControls(); return }
+    // UIKit delivers both actions on the main thread. Only the displayed preview may decide once.
+    private func consumePreview(_ commandID: String) -> Bool {
+        guard OwnerTruthLiveConfirmationGate.isEnabled else { return true }
+        guard presentedCommandID == commandID else { return false }
+        presentedCommandID = nil
+        return true
+    }
+
+    private enum VerifiedDraftCleanup { case cleared, newerEditRetained, differentEditRetained, unverified }
+
+    private static func cleanupVerifiedDraft(_ reviewed: OwnerTruthCandidateEditDraftStore.Draft?,
+        store: OwnerTruthCandidateEditDraftStore, topicID: String, lease: AccountLease) -> VerifiedDraftCleanup {
+        let reviewedRevision = reviewed?.editRevision ?? 0
         do {
-            try pending.upsertGroup(OwnerTruthMemoryChangeSetGroupPendingResultRecord(accountLease: lease, vaultID: vault, commandID: commandID, proposal: proposal))
-        } catch { busy = false; notice.text = "无法保存确认记录，尚未发送。"; updateControls(); return }
+            if let reviewed {
+                try store.discardReviewedLiveDraft(reviewed, for: lease)
+            }
+            if let remaining = try store.load(candidateID: topicID, for: lease) {
+                if remaining.editRevision > reviewedRevision { return .newerEditRetained }
+                return remaining != reviewed ? .differentEditRetained : .unverified
+            }
+            return .cleared
+        } catch {
+            // A CAS conflict can prove that a newer, readable edit remains.
+            // An IO error never proves what text is still available on disk.
+            if case .staleEdit? = error as? OwnerTruthCandidateEditDraftStore.StoreError,
+               let remaining = try? store.load(candidateID: topicID, for: lease) {
+                if remaining.editRevision > reviewedRevision { return .newerEditRetained }
+                if remaining != reviewed { return .differentEditRetained }
+            }
+            return .unverified
+        }
+    }
+
+    private func canFinishVerifiedConfirmation() -> Bool {
+        let validation = runtime.validate(lease, at: .commit)
+        return validation.allowed && !validation.sessionRotated
+    }
+
+    private func submit(commandID: String, edits: [String: String], rejecting: Bool,
+                        proposal: OwnerTruthMemoryChangeSetGroupProposal,
+                        localReview: OwnerTruthLocalRecognitionReview? = nil) {
+        guard consumePreview(commandID) else { return }
+        guard runtime.validate(lease, at: .request).allowed, let vault = OwnerTruthVaultID(lease.vaultId) else { busy = false; updateControls(); return }
+        if OwnerTruthLiveReviewCoverageGate.isEnabled,
+           (!previewAuthorityIsCurrent() || proposal.ownerReviewMaterial?.permits(commandID: commandID, rejecting: rejecting) != true) {
+            busy = false; notice.text = "本次核对未允许这项操作，请重新选择。"; updateControls(); return
+        }
+        let reviewedDraft = draft
+        let record = OwnerTruthMemoryChangeSetGroupPendingResultRecord(accountLease: lease,
+            vaultID: vault, commandID: commandID, proposal: proposal)
+        do {
+            if OwnerTruthLiveConfirmationGate.isEnabled {
+                guard OwnerTruthLiveConfirmationContract.previewMatches(proposal, theme: theme, edits: edits, rejecting: rejecting) else {
+                    busy = false; notice.text = "确认信息与本次选择不一致，请重新预览。"; updateControls(); return
+                }
+                // The owner may have left this sheet open while a later recognition arrived.
+                // Recheck after dismissal, before reserving a command or exposing a write.
+                if OwnerTruthLiveLocalReviewGate.isEnabled {
+                    guard let localReview, let material = proposal.ownerReviewMaterial,
+                          rejecting ? localReview.canReject : localReview.canSave,
+                          localReview == OwnerTruthInterviewLiveTurnOutboxStore.shared.localRecognitionReview(
+                              for: lease, material: material), previewAuthorityIsCurrent() else {
+                        busy = false
+                        notice.text = "本机识别记录有变化，这次选择未提交。请重新预览后再决定。"
+                        updateControls()
+                        return
+                    }
+                }
+                try OwnerTruthLiveConfirmationPendingAccess.reserve(record, in: pending)
+            } else { try pending.upsertGroup(record) }
+        } catch {
+            busy = false
+            if OwnerTruthLiveConfirmationGate.isEnabled {
+                unresolved = true
+                notice.text = "本机审核记录尚未核实，请返回列表核实后继续。"
+            } else { notice.text = "无法保存确认记录，尚未发送。" }
+            updateControls(); return
+        }
         notice.text = "正在保存确认结果…"
         client.confirmOwnerTruthLiveTheme(lease: lease, theme: theme, commandID: commandID, edits: edits,
-            rejecting: rejecting, proposal: proposal) { [weak self] outcome in
+            rejecting: rejecting, proposal: proposal) { [weak self, pending, runtime, lease] outcome in
             DispatchQueue.main.async {
+                // The terminal rejection owns the exact pending record, not the
+                // detail page's lifetime. Never discard edits on this path.
+                var removedOriginal = false
+                var sameScopeRotatedVerifiedRejection = false
+                var checkedOutcome = outcome
+                if OwnerTruthLiveConfirmationGate.isEnabled,
+                   OwnerTruthLiveConfirmationContract.requiresOriginalDecisionLookup(outcome),
+                   case .serverRejected(let error) = outcome {
+                    checkedOutcome = .outcomeUnknown(error)
+                }
+                if OwnerTruthLiveConfirmationGate.isEnabled {
+                    let validation = runtime.validate(lease, at: .commit)
+                    if OwnerTruthLiveReviewCoverageGate.isEnabled, validation.allowed, validation.sessionRotated,
+                       case .serverRejected(let error) = checkedOutcome,
+                       case .backendError(let status, let context)? = error as? DreamJourneyBackendClient.ClientError,
+                       status == 409, let rejection = context.liveThemeRejection {
+                        switch rejection {
+                        case .themeReviewCoverageChanged, .themeLateOwnerTurnUnverifiable:
+                            sameScopeRotatedVerifiedRejection = true
+                        }
+                    }
+                    let sameScopeProvenNotSent: Bool
+                    if OwnerTruthLiveReviewCoverageGate.isEnabled, case .notSent = checkedOutcome {
+                        sameScopeProvenNotSent = validation.allowed
+                    } else { sameScopeProvenNotSent = false }
+                    // A proven non-exposed attempt may remove only its exact reservation even
+                    // after same-scope credential rotation. Unknown outcomes stay locked.
+                    guard validation.allowed else { return }
+                    if validation.sessionRotated, !sameScopeProvenNotSent, !sameScopeRotatedVerifiedRejection {
+                        // The exposed decision remains unknown under the old credentials.
+                        // Keep its exact reservation and retire the page; only the list
+                        // may query the original command with validated current credentials.
+                        if OwnerTruthLiveReviewCoverageGate.isEnabled, let self {
+                            self.busy = false
+                            self.unresolved = true
+                            self.retiredAfterCredentialRotation = true
+                            self.notice.text = "结果尚未确认，请返回列表核实。不会自动重复提交。"
+                            self.updateControls()
+                        }
+                        return
+                    }
+                    switch checkedOutcome {
+                    case .notSent, .serverRejected:
+                        removedOriginal = (try? OwnerTruthLiveConfirmationPendingAccess.removeOriginal(record, from: pending)) == true
+                    default: break
+                    }
+                }
                 guard let self, self.runtime.validate(self.lease, at: .commit).allowed else { return }
                 self.busy = false
-                switch outcome {
-                case .committed:
+                if sameScopeRotatedVerifiedRejection { self.retiredAfterCredentialRotation = true }
+                if OwnerTruthLiveConfirmationGate.isEnabled, case .committed(let commit) = checkedOutcome {
+                    do { try OwnerTruthLiveConfirmationContract.validate(commit, vaultID: record.vaultID,
+                        commandID: record.commandID, binding: record.binding) }
+                    catch { checkedOutcome = .outcomeUnknown(error) }
+                }
+                switch checkedOutcome {
+                case .committed(let commit):
                     do {
-                        try self.pending.removeGroup(subjectID: self.lease.subjectId, vaultID: self.lease.vaultId, commandID: commandID)
-                        if let draft = self.draft { try self.drafts.discard(candidateID: self.theme.binding.topicId, expectedEditRevision: draft.editRevision, for: self.lease) }
-                        self.onCompleted?(); self.navigationController?.popViewController(animated: true)
-                    } catch { self.unresolved = true; self.notice.text = "已保存；本地确认记录待核实，请返回列表。" }
+                        if OwnerTruthLiveConfirmationGate.isEnabled {
+                            guard try OwnerTruthLiveConfirmationPendingAccess.removeOriginal(record, from: self.pending) else {
+                                throw OwnerTruthRemoteContractError.invalidDecision("Pending Live command changed")
+                            }
+                            // Only this exact record's successful cleanup can publish the
+                            // verified decision. Local draft cleanup must not suppress it.
+                            self.unresolved = true
+                            self.updateControls()
+                            self.onVerifiedCompletion?(record, commit)
+                            guard self.canFinishVerifiedConfirmation() else {
+                                self.notice.text = "账号状态已更新，请返回列表。"; self.updateControls(); return
+                            }
+                            let cleanup = OwnerTruthLiveThemeDetailViewController.cleanupVerifiedDraft(reviewedDraft, store: self.drafts,
+                                topicID: self.theme.binding.topicId, lease: self.lease)
+                            self.onCompleted?()
+                            guard self.canFinishVerifiedConfirmation() else {
+                                self.notice.text = "账号状态已更新，请返回列表。"; self.updateControls(); return
+                            }
+                            let resultText = rejecting ? "已确认不保存。" : "已保存到正式记忆。"
+                            switch cleanup {
+                            case .cleared:
+                                self.notice.text = resultText
+                                self.navigationController?.popViewController(animated: true)
+                            case .newerEditRetained:
+                                self.notice.text = resultText + "本机较新的编辑已保留，尚未提交。"
+                            case .differentEditRetained:
+                                self.notice.text = resultText + "本机其他编辑已保留，尚未提交。"
+                            case .unverified:
+                                self.notice.text = resultText + "本机草稿的清理结果暂无法核对。"
+                            }
+                        } else {
+                            try self.pending.removeGroup(subjectID: self.lease.subjectId, vaultID: self.lease.vaultId, commandID: commandID)
+                            if let draft = self.draft { try self.drafts.discard(candidateID: self.theme.binding.topicId, expectedEditRevision: draft.editRevision, for: self.lease) }
+                            self.onCompleted?(); self.navigationController?.popViewController(animated: true)
+                        }
+                    } catch {
+                        self.unresolved = true
+                        self.notice.text = OwnerTruthLiveConfirmationGate.isEnabled
+                            ? "已收到本次处理结果，本机记录仍需核实，请返回列表。"
+                            : "已保存；本地确认记录待核实，请返回列表。"
+                    }
                 case .notSent, .serverRejected:
-                    do { try self.pending.removeGroup(subjectID: self.lease.subjectId, vaultID: self.lease.vaultId, commandID: commandID) }
-                    catch { self.unresolved = true }
-                    self.notice.text = "未完成确认，请返回刷新；编辑仍保留。"
+                    if OwnerTruthLiveConfirmationGate.isEnabled {
+                        self.unresolved = !removedOriginal
+                    } else {
+                        do { try self.pending.removeGroup(subjectID: self.lease.subjectId, vaultID: self.lease.vaultId, commandID: commandID) }
+                        catch { self.unresolved = true }
+                    }
+                    if OwnerTruthLiveConfirmationGate.isEnabled, self.unresolved {
+                        self.notice.text = "本机审核记录尚未清除，请返回列表核实。"
+                    } else if sameScopeRotatedVerifiedRejection {
+                        self.notice.text = "本次确认未通过，编辑已保留。请返回列表，重新打开这条记忆再核对。"
+                    } else if OwnerTruthLiveConfirmationGate.isEnabled, case .serverRejected = outcome {
+                        self.notice.text = "本次确认未通过，编辑已保留。请重新预览后再选择。"
+                    } else {
+                        self.notice.text = "未完成确认，请返回刷新；编辑仍保留。"
+                    }
                 case .outcomeUnknown:
                     self.unresolved = true; self.notice.text = "结果尚未确认，请返回列表核实。不会自动重复提交。"
                 }
@@ -21229,4 +21559,161 @@ enum OwnerTruthMemoryDisplay {
         formatter.dateFormat = "yyyy年M月d日 HH:mm"
         return "\(prefix) \(formatter.string(from: date))"
     }
+}
+
+
+/// Ephemeral owner-only screen. Supplemental words are labels, never editor/draft values.
+final class OwnerTruthLiveOwnerReviewViewController: UIViewController, UIAdaptivePresentationControllerDelegate {
+    private let originalText: String
+    private var material: OwnerTruthLiveOwnerReviewMaterial?
+    private var localReview: OwnerTruthLocalRecognitionReview?
+    private let rejecting: Bool
+    private let canRead: () -> Bool
+    private let cancel: () -> Void
+    private var choose: (() -> Void)?
+    private var rejectInstead: (() -> Void)?
+    private let content = UIStackView()
+    private let actions = UIStackView()
+    private let decision = UIButton(type: .system)
+    private var consumed = false
+    private var authorityLink: CADisplayLink?
+    private final class AuthorityTick: NSObject {
+        weak var owner: OwnerTruthLiveOwnerReviewViewController?
+        @objc func tick() { owner?.checkAuthority() }
+    }
+    private let authorityTick = AuthorityTick()
+    init(originalText: String, material: OwnerTruthLiveOwnerReviewMaterial, rejecting: Bool,
+         localReview: OwnerTruthLocalRecognitionReview? = nil,
+         canRead: @escaping () -> Bool, cancel: @escaping () -> Void,
+         choose: @escaping () -> Void, rejectInstead: @escaping () -> Void) {
+        self.originalText = originalText; self.material = material; self.rejecting = rejecting
+        self.localReview = localReview
+        self.canRead = canRead; self.cancel = cancel; self.choose = choose; self.rejectInstead = rejectInstead
+        super.init(nibName: nil, bundle: nil)
+        isModalInPresentation = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewDidLoad() {
+        super.viewDidLoad(); title = "核对这条记忆"; view.backgroundColor = .systemBackground
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "返回编辑", style: .plain, target: self, action: #selector(back))
+        let scroll = UIScrollView(); scroll.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(scroll)
+        scroll.accessibilityIdentifier = "live-owner-review-scroll"
+        content.axis = .vertical; content.spacing = 16; content.translatesAutoresizingMaskIntoConstraints = false; scroll.addSubview(content)
+        actions.axis = .vertical; actions.spacing = 4; actions.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(actions)
+        decision.accessibilityIdentifier = "live-owner-review-decide"
+        decision.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        NSLayoutConstraint.activate([
+            actions.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            actions.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            actions.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), scroll.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -12),
+            content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+            content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+            content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 20),
+            content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -20),
+            content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)])
+        guard let material, canRead() else { conceal(); return }
+        let maySave = material.verified && material.allowedActions.contains("accept") && localReview?.canSave != false
+        let mayReject = material.allowedActions.contains("reject") && localReview?.canReject != false
+        let hasLocalConflict = localReview?.conflicts.isEmpty == false
+        if let localReview, hasLocalConflict {
+            label("同一句话有不同的识别结果", id: "live-owner-review-local-heading", style: .headline)
+            for (index, conflict) in localReview.conflicts.enumerated() {
+                label("整理时采用的文字\n" + conflict.sealedText, id: "live-owner-review-sealed-\(index)")
+                if let later = conflict.laterText {
+                    label("本机后来收到的文字\n" + later, id: "live-owner-review-later-\(index)")
+                } else {
+                    label("之前收到的另一份识别已无法核对。", id: "live-owner-review-lost-\(index)")
+                }
+            }
+            label(rejecting ? "不保存只会放弃下面这条记忆，其他内容会保留。" : "识别结果仅供核对，不会追加到下面这条记忆中。",
+                  id: "live-owner-review-local-scope", style: .footnote)
+        }
+        if let localReview, localReview.conflicts.contains(where: { $0.laterText == nil }) {
+            label("暂时不能保存。你仍可以选择不保存这条记忆。",
+                  id: "live-owner-review-local-blocked", style: .headline)
+        }
+        // A long original memory cannot bury the new words or the reason saving is blocked.
+        if !material.verified {
+            label("后来补回的话暂时无法核对，现在不能保存这条记忆。", id: "live-owner-review-status", style: .headline)
+            label("未经核实的原话不会展示。你可以选择不保存这条记忆，后来补回的话和其他记忆不会被删除。", id: "live-owner-review-scope", style: .footnote)
+        } else if !material.turns.isEmpty {
+            label("同场后来补回的话（仅供本人此次核对）", id: "live-owner-review-status", style: .headline)
+            for turn in material.turns { label("第\(turn.sequence)句：\n\(turn.text)", id: "live-owner-review-turn-\(turn.messageID)") }
+            let scope = rejecting ? "此次只选择不保存下面这条记忆，不会删除后来补回的话或其他记忆。"
+                : (maySave ? "此次只保存下面这条记忆。上面的补句仅供你核对，不会一并保存。" : "上面的补句仅供核对，不会一并保存。")
+            label(scope, id: "live-owner-review-scope", style: .footnote)
+        } else if maySave && !hasLocalConflict {
+            label(rejecting ? "请核对要选择不保存的内容。其他记忆不会被删除。" : "请核对这次要保存的内容与修改。", id: "live-owner-review-scope", style: .footnote)
+        }
+        if !hasLocalConflict {
+            label(maySave ? "你可保存或不保存这条记忆。返回编辑可以更改选择。" : "本次只允许选择不保存。", id: "live-owner-review-allowed-actions", style: .footnote)
+        }
+        let scopeTitle = rejecting ? "这次不保存的内容" : (maySave ? "这次要保存的内容" : "待确认的内容")
+        label(hasLocalConflict ? scopeTitle : "这条记忆与本次修改", id: nil, style: .headline)
+        label(originalText, id: "live-owner-review-original")
+        let allowed = rejecting ? mayReject : maySave
+        if !rejecting && mayReject && (!allowed || hasLocalConflict) {
+            let reject = UIButton(type: .system); reject.setTitle("不保存这条记忆", for: .normal)
+            reject.accessibilityIdentifier = "live-owner-review-preview-reject"
+            reject.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+            reject.addTarget(self, action: #selector(newRejectPreview), for: .touchUpInside); actions.addArrangedSubview(reject)
+        }
+        decision.setTitle(rejecting ? "确认不保存这条记忆" : (allowed ? "确认只保存这条记忆" : "现在不能保存这条记忆"), for: .normal)
+        decision.isEnabled = allowed; decision.addTarget(self, action: #selector(commitChoice), for: .touchUpInside)
+        actions.addArrangedSubview(decision)
+        NotificationCenter.default.addObserver(self, selector: #selector(conceal), name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(conceal), name: .djAccountLifecycleWillTeardown, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(checkAuthority), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        navigationController?.isModalInPresentation = true
+        navigationController?.presentationController?.delegate = self
+        checkAuthority()
+        if material != nil && authorityLink == nil {
+            authorityTick.owner = self
+            authorityLink = CADisplayLink(target: authorityTick, selector: #selector(AuthorityTick.tick))
+            authorityLink?.add(to: .main, forMode: .common)
+        }
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        authorityLink?.invalidate(); authorityLink = nil
+        if isBeingDismissed || navigationController?.isBeingDismissed == true || isMovingFromParent { cancelOnce() }
+    }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { cancelOnce() }
+    private func label(_ text: String, id: String?, style: UIFont.TextStyle = .body) {
+        let label = UILabel(); label.numberOfLines = 0; label.text = text
+        label.font = .preferredFont(forTextStyle: style); label.adjustsFontForContentSizeCategory = true
+        label.textColor = style == .footnote ? .secondaryLabel : .label
+        label.accessibilityIdentifier = id; content.addArrangedSubview(label)
+    }
+    @objc private func checkAuthority() { if !canRead() { conceal() } }
+    func retireSensitivePreview() { conceal() }
+    @objc private func conceal() {
+        material = nil; localReview = nil; choose = nil; rejectInstead = nil
+        authorityLink?.invalidate(); authorityLink = nil; content.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        actions.arrangedSubviews.forEach { if $0 !== decision { $0.removeFromSuperview() } }
+        decision.isEnabled = false
+        label("本次核对已暂停，请返回编辑后重新预览。", id: "live-owner-review-concealed", style: .headline)
+    }
+    private func cancelOnce() {
+        guard !consumed else { return }; consumed = true; material = nil; localReview = nil; choose = nil; rejectInstead = nil; cancel()
+    }
+    private func finish(_ action: @escaping () -> Void) {
+        guard !consumed else { return }; consumed = true; material = nil; localReview = nil; choose = nil; rejectInstead = nil
+        authorityLink?.invalidate(); authorityLink = nil
+        dismiss(animated: true, completion: action)
+    }
+    @objc private func back() { finish(cancel) }
+    @objc private func commitChoice() {
+        guard canRead(), let material,
+              material.allowedActions.contains(rejecting ? "reject" : "accept"), rejecting || material.verified,
+              (rejecting ? localReview?.canReject : localReview?.canSave) != false else { conceal(); return }
+        guard let choose else { return }; finish(choose)
+    }
+    @objc private func newRejectPreview() { guard canRead(), material != nil else { conceal(); return }; guard let rejectInstead else { return }; finish(rejectInstead) }
+    deinit { authorityLink?.invalidate(); NotificationCenter.default.removeObserver(self) }
 }
