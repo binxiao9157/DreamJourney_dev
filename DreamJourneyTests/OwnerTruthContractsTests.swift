@@ -3386,6 +3386,30 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testPersonalLiveInterruptsAudibleReplyWithoutPlayerStartOnlyOnNewSpeech() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBarge")
+    }
+
+    @MainActor
+    func testPersonalLiveExplicitStopStillSendsOneInterrupt() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargeExplicit")
+    }
+
+    @MainActor
+    func testPersonalLiveBargeDuringSynthesisRetiresOnlyOldReply() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargeSynthesizing")
+    }
+
+    @MainActor
+    func testPersonalLiveBargeWithoutPlayerOutputNeverCompletes() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargeSilent")
+    }
+
+    @MainActor
     func testPersonalLiveDefaultsToOneBackendAuthorityAndClosesAfterPCMDrain() throws {
         installLiveReviewTestPolicy()
         try exerciseMICProductionManager(scenario: "farewellDefaultPersonal")
@@ -3493,7 +3517,8 @@ final class OwnerTruthContractsTests: XCTestCase {
         manager.setLiveContextQuestionIdentityForTesting(scenario.hasPrefix("contextUpdateIdentity") ? true : nil)
         SpeechEngine.resetControlledBoundary()
         let controller = EchoViewController()
-        let defaultPersonal = scenario == "farewellDefaultPersonal"
+        let isBarge = scenario.hasPrefix("personalBarge")
+        let defaultPersonal = scenario == "farewellDefaultPersonal" || isBarge
         if scenario.hasPrefix("farewell") && !defaultPersonal {
             controller.forceProviderGroundingForTesting = true
         }
@@ -3599,8 +3624,8 @@ final class OwnerTruthContractsTests: XCTestCase {
                 if scenario == "handoff" { uptime += 1 }
                 done(true)
             }, configureSDK: nil, startSDK: nil, prepareAudio: nil,
-            capturesMemory: scenario.hasPrefix("farewell"))
-        if scenario.hasPrefix("farewell") {
+            capturesMemory: scenario.hasPrefix("farewell") || isBarge)
+        if scenario.hasPrefix("farewell") || isBarge {
             controller.setVoiceLaunchCaptureFactoryForTesting { currentLease, _ in
                 captureIndex += 1
                 let capture = EchoLiveMemoryCaptureCoordinator(accountLease: currentLease,
@@ -3665,11 +3690,107 @@ final class OwnerTruthContractsTests: XCTestCase {
             engine.emit(SEEngineError)
         } else {
             XCTAssertEqual(engine.count(SEDirectiveStartEngine), 1)
-            if scenario == "handoff" || scenario == "replacement" || scenario == "stopClose" || scenario.hasPrefix("farewell") || scenario.hasPrefix("contextUpdate") {
+            if scenario == "handoff" || scenario == "replacement" || scenario == "stopClose" || scenario.hasPrefix("farewell") || isBarge || scenario.hasPrefix("contextUpdate") {
                 if scenario == "handoff" { uptime += 3 }
                 engine.emit(SEEventSessionStarted)
                 XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { listening == 1 })
                 XCTAssertTrue(manager.isDialogActive)
+                if isBarge {
+                    XCTAssertTrue(manager.isRetrievalFirstLive)
+                    let spy = MICIngressDelegateSpy()
+                    let original = manager.delegate
+                    manager.delegate = spy
+                    defer { manager.delegate = original; controller.stopVoiceForTesting() }
+                    func flush() {
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { manager.controlledCallbackDrainForTesting == 0 })
+                    }
+                    func speak(_ n: Int) throws -> Data {
+                        let body = Data(#"{"question_id":"q\#(n)","results":[{"text":"问题\#(n)","is_interim":false}]}"#.utf8)
+                        engine.emit(SEEventASRResponse, data: body)
+                        engine.emit(SEEventASREnded, data: Data("{}".utf8))
+                        flush()
+                        let question = try XCTUnwrap(spy.questions.last)
+                        XCTAssertEqual(question.text, "问题\(n)")
+                        XCTAssertTrue(manager.claimSealedQuestion(question, playback: false))
+                        XCTAssertTrue(manager.submitLiveAnswerText("回答\(n)", question: question, traceID: nil, source: "controlled"))
+                        let packet = Data(#"{"question_id":"tts\#(n)","reply_id":"r\#(n)","tts_type":"chat_tts_text","text":"回答\#(n)"}"#.utf8)
+                        engine.emit(SEEventTTSSentenceStart, data: packet)
+                        flush()
+                        XCTAssertTrue(spy.playback.contains(.providerAccepted(replyID: "r\(n)")))
+                        return packet
+                    }
+                    let greeting = Data(#"{"question_id":"intro","reply_id":"greeting","tts_type":"chat_tts_text"}"#.utf8)
+                    engine.emit(SEEventTTSSentenceStart, data: greeting)
+                    engine.emit(SEEventTTSEnded, data: greeting)
+                    flush()
+                    let first = try speak(1)
+                    let voice = Data(repeating: 17, count: 960)
+                    let quiet = Data(repeating: 0, count: 9600)
+                    engine.emit(SEDecoderAudioData, data: voice + voice)
+                    engine.emit(SEPlayerAudioData, data: quiet)
+                    flush()
+                    XCTAssertFalse(manager.isAISpeaking)
+                    engine.emit(SEPlayerAudioData, data: voice)
+                    let ended = scenario != "personalBargeSynthesizing"
+                    if ended { engine.emit(SEEventTTSEnded, data: first) }
+                    flush()
+                    XCTAssertEqual(spy.playback.contains(.synthesisEnded(replyID: "r1")), ended)
+                    if scenario == "personalBargeExplicit" {
+                        XCTAssertTrue(manager.interruptAI())
+                        flush()
+                        XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 1)
+                        XCTAssertEqual(spy.playback.filter { $0 == .interrupted(replyID: "r1") }.count, 1)
+                        XCTAssertFalse(manager.interruptAI())
+                        XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 1)
+                        XCTAssertFalse(manager.isAISpeaking)
+                        return
+                    }
+                    engine.emit(SEEventASRResponse, data: Data(#"{"question_id":"q1","results":[{"text":"问题1","is_interim":false}]}"#.utf8))
+                    flush()
+                    XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 0)
+                    engine.emit(SEEventASRInfo, data: Data(#"{"question_id":"q2"}"#.utf8))
+                    flush()
+                    XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 0)
+                    // A late old final must not inherit the new ID-only window.
+                    engine.emit(SEEventASRResponse, data: Data(#"{"question_id":"q1","results":[{"text":"问题1","is_interim":false}]}"#.utf8))
+                    flush()
+                    XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 0)
+                    XCTAssertTrue(manager.isAISpeaking)
+                    let interim = Data(#"{"results":[{"text":"问题2","is_interim":true}]}"#.utf8)
+                    engine.emit(SEEventASRResponse, data: interim)
+                    engine.emit(SEEventASRResponse, data: interim)
+                    flush()
+                    // Native ASR has taken over. A further 3010 can silence the next
+                    // client TTS even when its decoder delivers the entire reply.
+                    let redundantCancel = engine.count(SEDirectiveEventClientInterrupt)
+                    XCTAssertEqual(redundantCancel, 0)
+                    XCTAssertEqual(spy.playback.filter { $0 == .interrupted(replyID: "r1") }.count, 1)
+                    XCTAssertFalse(manager.isAISpeaking)
+                    let submissions = engine.count(SEDirectiveEventSayHello)
+                    let second = try speak(2)
+                    XCTAssertEqual(engine.count(SEDirectiveEventSayHello), submissions + 1)
+                    engine.emit(SEEventTTSEnded, data: first)
+                    engine.emit(SEDecoderAudioData, data: voice)
+                    if redundantCancel == 0 && scenario != "personalBargeSilent" {
+                        engine.emit(SEPlayerAudioData, data: voice)
+                    }
+                    engine.emit(SEEventTTSEnded, data: second)
+                    flush()
+                    XCTAssertFalse(spy.playback.contains(.audioFinished(replyID: "r2")))
+                    engine.emit(SEPlayerAudioData, data: quiet)
+                    flush()
+                    XCTAssertEqual(spy.playback.filter { $0 == .audioFinished(replyID: "r2") }.count,
+                                   scenario == "personalBargeSilent" ? 0 : 1)
+                    XCTAssertEqual(engine.count(SEDirectiveEventSayHello), submissions + 1)
+                    XCTAssertFalse(spy.playback.contains(.audioFinished(replyID: "r1")))
+                    XCTAssertEqual(spy.questions.count, 2)
+                    XCTAssertFalse(manager.isAISpeaking)
+                    engine.emit(SEEventASRResponse, data: Data(#"{"question_id":"q3","results":[{"text":"下一问","is_interim":true}]}"#.utf8))
+                    flush()
+                    XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 0)
+                    XCTAssertEqual(spy.playback.filter { $0 == .interrupted(replyID: "r1") }.count, 1)
+                    return
+                }
                 if scenario.hasPrefix("contextUpdate") {
                     let utterance = Data("{\"question_id\":\"context-question\",\"results\":[{\"text\":\"我最近喜欢喝咖啡\",\"is_interim\":false}]}".utf8)
                     engine.emit(SEEventASRResponse, data: utterance)
@@ -48262,6 +48383,10 @@ private final class ImmediateNavigationController: UINavigationController {
 }
 
 private final class MICIngressDelegateSpy: DialogEngineDelegate {
+    var questions: [LiveSealedQuestion] = []
+    var playback: [DialogEngineDelegatedPlaybackProgress] = []
+    func onSealedLiveQuestion(_ question: LiveSealedQuestion) { questions.append(question) }
+    func onDelegatedPlaybackProgress(_ progress: DialogEngineDelegatedPlaybackProgress) { playback.append(progress) }
     var events: [NativeLiveCanonicalTranscriptEvent] = []
 
     func onDialogStarted() {}

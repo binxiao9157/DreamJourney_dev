@@ -1543,6 +1543,17 @@ struct LiveSealedQuestionGate {
         return true
     }
 
+    // Only the currently admitted ASR window can supply evidence of new speech.
+    // An ID-only packet can open that window, but cannot interrupt by itself.
+    func speakingMember(for result: DialogProviderCanonicalIngressResult) -> String? {
+        guard let w = window, w.blocked == nil, let event = result.event,
+              event.role == .owner, event.canonicalTurnID == w.member,
+              event.ingressOrdinal == result.callbackOrdinal, result.callbackOrdinal == lastOrdinal,
+              event.finalityEvidence == .explicitInterim || event.finalityEvidence == .explicitFinal,
+              !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return w.member
+    }
+
     private var lastOrdinal: UInt64 = 0
     let operation: UUID
     let engine: UUID
@@ -3910,6 +3921,7 @@ private struct DialogEngineFrozenProviderMessage {
     let metadata: DialogProviderEventMetadata
     let canonicalOwnerDeliveredAtIngress: Bool
     let canonicalAssistantDeliveredAtIngress: Bool
+    var speakingMember: String? = nil
     var sealedQuestion: LiveSealedQuestion? = nil
     var sealBlock: LiveSealedQuestionGate.Block? = nil
 }
@@ -4519,11 +4531,7 @@ final class DialogEngineManager: NSObject {
                     callbackContext: callbackContext
                 )
             }
-            isAISpeaking = false
-            providerReplyPlaybackState.reset()
-        providerPCMDrain.reset()
-            providerInterruptionState.clearAudibleReply()
-            resetDelegatedClientPlaybackState()
+            clearInterruptedPlayback()
             print("[DialogEngine] ✅ 已打断 AI 播报")
             DDLogInfo("[DialogEngine] 客户端打断 AI")
             if notifiesUserInterruption,
@@ -4538,6 +4546,17 @@ final class DialogEngineManager: NSObject {
             print("[DialogEngine] ⚠️ 打断指令发送失败: \(result.rawValue)")
             return false
         }
+    }
+
+    private func clearInterruptedPlayback() {
+        isAISpeaking = false
+        providerReplyPlaybackState.reset()
+        providerPCMDrain.reset()
+        providerInterruptionState.clearAudibleReply()
+        if let reply = delegatedClientPlaybackReplyID {
+            delegatedClientTTSReplyIDs.remove(reply)
+        }
+        resetDelegatedClientPlaybackState()
     }
 
     /// 初始化引擎（预加载）
@@ -6210,7 +6229,8 @@ final class DialogEngineManager: NSObject {
         }
         if previousQuestionID != providerTurnCorrelation.currentQuestionID {
             providerReplyPlaybackState.reset()
-        providerPCMDrain.reset()
+            // A provider ID change is not a terminal event for client-submitted audio.
+            if !isRetrievalFirstLive || submittedQuestion == nil { providerPCMDrain.reset() }
             providerCanonicalAssistantTextState.reset()
             providerCanonicalAssistantStreamState.reset()
             providerActiveChatReplyID = nil
@@ -6263,8 +6283,16 @@ final class DialogEngineManager: NSObject {
         metadata: DialogProviderEventMetadata,
         recognizedText: String?,
         data: Data,
+        speakingMember: String?,
+        speechRequest: UUID?,
         callbackContext: DialogEngineProviderCallbackContext
     ) {
+        if isRetrievalFirstLive {
+            guard let question = submittedQuestion, speechRequest == question.requestID,
+                  question.engine == callbackContext.engineGeneration,
+                  question.operation == callbackContext.dialogOperationId,
+                  let speakingMember, speakingMember != question.member else { return }
+        }
         if protectsLiveContextQuestionCorrelation(callbackContext) {
             guard LiveContextQuestionIdentityPolicy.questionID(in: data) != nil else { return }
             if let accepted = liveContextAcceptedTTSIdentity,
@@ -6282,6 +6310,19 @@ final class DialogEngineManager: NSObject {
             .isEmpty == false
         if answerAuthority != .provider {
             guard hasRecognizedSpeech else { return }
+            if isRetrievalFirstLive, config.enablePlayer, isDelegatedClientTTSRouteSelected,
+               let reply = delegatedClientPlaybackReplyID, submittedSpeech.reply == reply {
+                // The native player handles barge-in on the new ASR stream.
+                // Sending 3010 here can mute the NEXT client-triggered reply.
+                // Retire only the bound reply, never mark it as played through.
+                guard emitDelegatedPlaybackProgress(.interrupted(replyID: reply),
+                                                    callbackContext: callbackContext) else { return }
+                recordNativeLiveDiagnostic(event: "nativeBargeIn", replyID: reply,
+                                           reason: "newBoundQuestion", speakingBefore: true,
+                                           speakingAfter: false)
+                clearInterruptedPlayback()
+                return
+            }
             _ = interruptAI(notifiesUserInterruption: true)
             return
         }
@@ -6377,7 +6418,8 @@ final class DialogEngineManager: NSObject {
             )
             chatBuffer = ""
             providerReplyPlaybackState.reset()
-        providerPCMDrain.reset()
+            // A provider ID change is not a terminal event for client-submitted audio.
+            if !isRetrievalFirstLive || submittedQuestion == nil { providerPCMDrain.reset() }
         }
         if isProviderOwnedLive {
             PrivacySafeDiagnostics.log(
@@ -6696,9 +6738,13 @@ extension DialogEngineManager {
         )
         var question: LiveSealedQuestion?
         var block: LiveSealedQuestionGate.Block?
+        var speakingMember: String?
         if let result = frozenMemory.result, sealedQuestionGate?.engine == engineGeneration,
            case .owner(let kind) = canonicalMemoryEventKind(rawEventCode: Int(type.rawValue)) {
             question = sealedQuestionGate?.observe(kind, data: data, result: result)
+            if kind == .asrInfo || kind == .asrResponse {
+                speakingMember = sealedQuestionGate?.speakingMember(for: result)
+            }
             if kind == .asrEnded, sealedQuestionGate?.lastBlockedOrdinal == result.callbackOrdinal {
                 block = sealedQuestionGate?.lastBlock
             }
@@ -6713,7 +6759,7 @@ extension DialogEngineManager {
             metadata: result.metadata,
             canonicalOwnerDeliveredAtIngress: result.event?.role == .owner,
             canonicalAssistantDeliveredAtIngress: frozenMemory.assistantDelivered,
-            sealedQuestion: question, sealBlock: block
+            speakingMember: speakingMember, sealedQuestion: question, sealBlock: block
         )
     }
 
@@ -7148,6 +7194,8 @@ extension DialogEngineManager {
                 metadata: providerMetadata,
                 recognizedText: parsedASRInfo?.text,
                 data: data,
+                speakingMember: frozen.speakingMember,
+                speechRequest: speechRequest,
                 callbackContext: callbackContext
             )
             // 重置静音超时计时器
@@ -7254,6 +7302,8 @@ extension DialogEngineManager {
                 metadata: providerMetadata,
                 recognizedText: parsedASRResponse?.text,
                 data: data,
+                speakingMember: frozen.speakingMember,
+                speechRequest: speechRequest,
                 callbackContext: callbackContext
             )
             // ASR 识别结果（流式，通过 is_interim 区分中间/最终）
@@ -7350,6 +7400,8 @@ extension DialogEngineManager {
                 metadata: providerMetadata,
                 recognizedText: confirmedQueryText,
                 data: data,
+                speakingMember: frozen.speakingMember,
+                speechRequest: speechRequest,
                 callbackContext: callbackContext
             )
             guard selectDelegatedClientTTSRouteIfNeeded(force: true) else {
@@ -7583,6 +7635,18 @@ extension DialogEngineManager {
                 resetDelegatedClientPlaybackState()
                 isAISpeaking = false
                 return
+            }
+            // The player can deliver audible PCM without a player-start event.
+            // This is an interruptibility signal only. Completion still requires
+            // the existing synthesis, sample, hash and silence checks above.
+            if isRetrievalFirstLive, !isAISpeaking, let reply = delegatedClientPlaybackReplyID,
+               submittedSpeech.reply == reply, providerPCMDrain.replyID == reply,
+               providerPCMDrain.generation == callbackContext.engineGeneration,
+               !providerPCMDrain.invalid, !providerPCMDrain.didDrain,
+               providerPCMDrain.decodedSamples >= providerPCMDrain.playedSamples,
+               providerPCMDrain.playedSamples > 0,
+               DialogPCM16WaveEncoder.containsAudibleSamples(data) {
+                isAISpeaking = true
             }
             if isProviderOwnedLive, config.enablePlayer,
                providerPCMDrain.played(data,
