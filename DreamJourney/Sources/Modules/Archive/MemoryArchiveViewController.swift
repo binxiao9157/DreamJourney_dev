@@ -8190,6 +8190,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             case .failed(let notice), .notSent(let notice), .serverRejected(let notice):
                 controller.setReviewSubmissionInFlight(false)
                 if notice == .candidateVersionChanged || notice == .candidateSourceInactive {
+                    if item.evidenceText != nil { controller.concealEvidence() }
                     controller.showReviewSubmissionFailure(self.noticeText(notice)) { [weak self, weak controller] in
                         guard let self, self.reviewContextGeneration == generation else { return }
                         controller?.navigationController?.popViewController(animated: true)
@@ -8675,6 +8676,24 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         if hasLocalChanges { setReviewWriteActionsEnabled(true) }
         NotificationCenter.default.addObserver(self, selector: #selector(flushDraft),
             name: UIApplication.willResignActiveNotification, object: nil)
+        if item.evidenceText != nil {
+            for name in [Notification.Name.djAccountLifecycleWillTeardown, .djRecoveryAuthorityEpochDidChange, .djUserDidLogout] {
+                NotificationCenter.default.addObserver(self, selector: #selector(concealEvidence), name: name, object: nil)
+            }
+        }
+    }
+
+    @objc fileprivate func concealEvidence() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.concealEvidence() }
+            return
+        }
+        correctionPreviewGeneration &+= 1
+        if presentedViewController is OwnerTruthReviewPreviewViewController { dismiss(animated: false) }
+        view.endEditing(true)
+        scrollView.isHidden = true
+        setReviewOutcomeUnknown()
+        title = "请返回重新核对"
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -8739,6 +8758,9 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         contentStack.addArrangedSubview(heading)
         contentStack.addArrangedSubview(introduction)
         contentStack.addArrangedSubview(makePrimaryContentCard())
+        if item.evidenceText != nil || item.requiresIndividualReview {
+            contentStack.addArrangedSubview(makeSourcesCard())
+        }
         contentStack.addArrangedSubview(makeChangeSetCard())
         contentStack.addArrangedSubview(makeFacetsCard())
 
@@ -8869,6 +8891,14 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
 
     private func makeSourcesCard() -> UIView {
         var views: [UIView] = [sectionTitle("来源依据")]
+        if item.requiresIndividualReview {
+            views.append(messageLabel("整理结果与原话可能不同，请逐项核对后再保存。"))
+        }
+        if let text = item.evidenceText {
+            let original = messageLabel("原话：\(text)")
+            original.accessibilityIdentifier = "candidate-owner-evidence"
+            views.append(original)
+        }
         for reference in item.sourceReferences {
             let sourceLabel = UILabel()
             sourceLabel.font = DJDesignTokens.Font.body(14)
@@ -21157,7 +21187,8 @@ private struct OwnerTruthKnowledgeDimensionConfirmationUIQAUseCaseVariants {
 /// Editing is local page state. The only persisted business states remain
 /// pending/accepted/rejected; the submitted proposal is frozen to what was shown.
 final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextViewDelegate {
-    private let theme: OwnerTruthLiveTheme
+    private var theme: OwnerTruthLiveTheme
+    private var reviewButtons: [String: UIButton] = [:]
     private let lease: AccountLease
     private let client: OwnerTruthLiveThemeClient
     private let runtime: AccountLeaseRuntimePort
@@ -21234,6 +21265,26 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
             }
         } catch { staleDraft = true; notice.text = "编辑草稿无法读取，已保留原文件；暂不能提交。" }
         for member in theme.members {
+            if let original = member.evidenceText, original != member.statement || member.requiresIndividualReview {
+                addLabel("原话：\(original)\n整理：\(member.statement)", font: .preferredFont(forTextStyle: .body))
+            }
+            if member.requiresIndividualReview {
+                let button = UIButton(type: .system)
+                button.setTitle("请核对这条差异", for: .normal)
+                button.setTitle("已逐条核对", for: .selected)
+                button.setImage(UIImage(systemName: "square"), for: .normal)
+                button.setImage(UIImage(systemName: "checkmark.square.fill"), for: .selected)
+                button.accessibilityIdentifier = "live-evidence-review-\(member.atomID)"
+                button.addAction(UIAction { [weak self, weak button] _ in
+                    guard let self, let button, !self.busy, !self.staleDraft,
+                          member.evidenceText != nil, self.runtime.validate(self.lease, at: .ui).allowed else { return }
+                    button.isSelected.toggle()
+                    self.theme.reviewedAtoms[member.atomID] = button.isSelected ? member.proposalHash : nil
+                    self.previewGeneration &+= 1
+                }, for: .touchUpInside)
+                stack.addArrangedSubview(button)
+                reviewButtons[member.atomID] = button
+            }
             let field = UITextView(); field.font = .preferredFont(forTextStyle: .body); field.isScrollEnabled = false
             field.text = restored[member.atomID] ?? member.statement; field.delegate = self
             field.backgroundColor = DJDesignTokens.Color.surface; field.textColor = DJDesignTokens.Color.textPrimary; field.layer.cornerRadius = 8
@@ -21251,6 +21302,24 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
             NotificationCenter.default.addObserver(self, selector: #selector(retireUnsentPreview), name: UIApplication.willResignActiveNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(retireUnsentPreview), name: .djAccountLifecycleWillTeardown, object: nil)
         }
+        if theme.members.contains(where: { $0.evidenceText != nil }) {
+            for name in [Notification.Name.djAccountLifecycleWillTeardown, .djRecoveryAuthorityEpochDidChange, .djUserDidLogout] {
+                NotificationCenter.default.addObserver(self, selector: #selector(concealEvidence), name: name, object: nil)
+            }
+        }
+        updateControls()
+    }
+    @objc private func concealEvidence() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.concealEvidence() }
+            return
+        }
+        retiredAfterCredentialRotation = true
+        theme.reviewedAtoms.removeAll()
+        retireUnsentPreview()
+        view.endEditing(true)
+        stack.isHidden = true
+        title = "请返回重新核对"
         updateControls()
     }
     override func viewWillDisappear(_ animated: Bool) {
@@ -21282,6 +21351,7 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         let allowed = runtime.validate(lease, at: .commit).allowed && !busy && !unresolved && !staleDraft && !retiredAfterCredentialRotation
         confirmButton.isEnabled = allowed && !draftNotSaved; rejectButton.isEnabled = allowed && !draftNotSaved; editButton.isEnabled = allowed
         fields.values.forEach { $0.isEditable = allowed }
+        reviewButtons.values.forEach { $0.isEnabled = allowed }
     }
     @objc private func toggleEdit() {
         editingFields.toggle(); fields.values.forEach { $0.isHidden = !editingFields }
@@ -21363,6 +21433,12 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
         previewGeneration &+= 1
         let generation = previewGeneration
         let edits = rejecting ? [:] : editedValues()
+        if !rejecting, theme.members.contains(where: {
+            $0.requiresIndividualReview && edits[$0.atomID] == nil && theme.reviewedAtoms[$0.atomID] != $0.proposalHash
+        }) {
+            notice.text = "请先逐条核对标出的差异，或修改整理内容。"
+            return
+        }
         guard edits.values.allSatisfy({ !$0.isEmpty && $0.count <= 4000 }) else { notice.text = "编辑内容不能为空或超过 4000 字。"; return }
         let commandID = UUID().uuidString.lowercased()
         previewAwaitingResponse = true
@@ -21378,7 +21454,12 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
                 }
                 self.previewAwaitingResponse = false
                 switch result {
-                case .failure:
+                case .failure(let error):
+                    if case DreamJourneyBackendClient.ClientError.backendError(let status?, _) = error,
+                       [403, 404, 409].contains(status), self.theme.members.contains(where: { $0.evidenceText != nil }) {
+                        self.concealEvidence()
+                        return
+                    }
                     self.busy = false; self.notice.text = "暂不能确认。内容可能已有更新，请返回刷新；你的编辑仍保留。"; self.updateControls()
                 case .success(let proposal):
                     guard proposal.reviewability == .reviewable,

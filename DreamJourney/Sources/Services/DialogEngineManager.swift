@@ -1642,7 +1642,7 @@ struct LiveSealedQuestionGate {
         let id = LiveContextQuestionIdentityPolicy.questionID(in: data)
         if let id, seen.contains(id), id != window?.question { return nil }
         if let id, seen.insert(id).inserted {
-            current = nil
+            // Opening an ASR window is not yet a replacement question.
             lastBlock = nil
             lastBlockedOrdinal = nil
             lastTextConflictSource = nil
@@ -7680,16 +7680,7 @@ extension DialogEngineManager {
                 guard let question = submittedQuestion, isCurrentSealedQuestion(question),
                       let text = submittedGroundedText else { return }
                 submittedGroundedText = nil
-                let event = NativeLiveCanonicalTranscriptEvent(
-                    canonicalTurnID: question.engine.uuidString.lowercased() + ":assistant:" + question.requestID.uuidString,
-                    role: .assistant, text: text, finality: .complete, finalityEvidence: .confirmed,
-                    evidenceSource: .assistantStream, sealing: .observeAndSeal, capturedAt: Date())
-                guard rawCanonicalIngressRouter.deliverAssistant(event, engineGeneration: question.engine) else {
-                    deliverProviderCallback(callbackContext) { _, delegate in
-                        delegate.onError(error: DialogEngineError.productionConfigurationMissing)
-                    }
-                    return
-                }
+                // The session-bound playback receipt commits the assistant transcript.
                 deliverProviderCallback(callbackContext) { _, delegate in delegate.onTTSStarted(text: text) }
                 return
             }
@@ -7811,16 +7802,16 @@ extension DialogEngineManager {
                 isAISpeaking = false
                 return
             }
-            // The player can deliver audible PCM without a player-start event.
-            // This is an interruptibility signal only. Completion still requires
-            // the existing synthesis, sample, hash and silence checks above.
+            // Some SDK versions omit player-start. Only matched audible player
+            // samples qualify, not synthesis, network packets or silence.
             if isRetrievalFirstLive, !isAISpeaking, let reply = delegatedClientPlaybackReplyID,
                submittedSpeech.reply == reply, providerPCMDrain.replyID == reply,
                providerPCMDrain.generation == callbackContext.engineGeneration,
                !providerPCMDrain.invalid, !providerPCMDrain.didDrain,
                providerPCMDrain.decodedSamples >= providerPCMDrain.playedSamples,
                providerPCMDrain.playedSamples > 0,
-               DialogPCM16WaveEncoder.containsAudibleSamples(data) {
+               DialogPCM16WaveEncoder.containsAudibleSamples(data),
+               emitDelegatedPlaybackProgress(.audioStarted(replyID: reply), callbackContext: callbackContext) {
                 isAISpeaking = true
             }
             if isProviderOwnedLive, config.enablePlayer,

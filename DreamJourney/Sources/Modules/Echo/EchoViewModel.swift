@@ -1505,6 +1505,7 @@ final class EchoViewModel {
         accountLease: AccountLease,
         resourceOwnerId: String,
         roleContextKey: String,
+        replayingQuestion: Bool = false,
         allowsDelayedReply: Bool = true
     ) -> Bool {
         guard accountLeaseRuntime.validate(accountLease, at: .request).allowed else {
@@ -1526,6 +1527,9 @@ final class EchoViewModel {
             return false
         }
 
+        if replayingQuestion {
+            return applyTurnIntent(.userTurnAccepted, state: .thinking)
+        }
         let nextUserTurnCount = currentSessionUserTurnCount + 1
         let delayedReplyTrigger: EchoDelayedReplyTrigger?
         if allowsDelayedReply && EchoReplyPacingPolicy.shouldWaitForReply(
@@ -1597,16 +1601,20 @@ final class EchoViewModel {
     }
 
     @discardableResult
-    func receiveAIReply(_ text: String) -> Bool {
+    func receiveAIReply(_ text: String, deferTranscript: Bool = false) -> Bool {
         guard !isNeutralSafetyMode else { return false }
         let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedText.isEmpty,
               applyTurnIntent(.replyStarted, state: .speaking) else { return false }
 
-        memoryManager.refreshForCurrentContext()
-        memoryManager.recordAITurn(text: normalizedText)
-        onTranscriptAppend?(normalizedText, false)
+        if !deferTranscript { recordDeliveredReply(normalizedText) }
         return true
+    }
+
+    func recordDeliveredReply(_ text: String, appendTranscript: Bool = true) {
+        memoryManager.refreshForCurrentContext()
+        memoryManager.recordAITurn(text: text)
+        if appendTranscript { onTranscriptAppend?(text, false) }
     }
 
     @discardableResult

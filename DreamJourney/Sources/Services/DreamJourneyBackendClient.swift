@@ -777,7 +777,7 @@ final class FeatureGateService {
         }
         if normalizedPath == "/profile" { return .profileSettings }
         if normalizedPath == "/context/build"
-            || normalizedPath == "/echo/answers" {
+            || ["/echo/answers", "/echo/answers/status", "/echo/answers/delivery"].contains(normalizedPath) {
             return .echoTextInput
         }
         if normalizedPath.hasPrefix("/echo/delayed-replies") { return .echoDelayedReplies }
@@ -4546,6 +4546,7 @@ struct EchoMemoryGrounding: Equatable {
 
 struct EchoAnswer: Equatable {
     static let schemaVersion = "echo-answer-v1"
+    var shouldPlay = true
 
     let answerId: String
     let text: String
@@ -4557,6 +4558,10 @@ struct EchoAnswer: Equatable {
     let fallbackReason: String?
 
     private let hasExplicitGrounding: Bool
+
+    var signalsOwnerMemoryGap: Bool {
+        hasExplicitGrounding ? memoryGrounding.outcome == .gap : signalsMemoryGap
+    }
 
     var signalsMemoryGap: Bool {
         if memoryGrounding.outcome == .gap {
@@ -8816,6 +8821,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         }
     }
 
+    enum EchoTurnFailure: Error { case retryable, unknown, rejected }
+
     func requestEchoAnswer(
         userId: String,
         query: String,
@@ -8828,6 +8835,11 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         productSessionID: String? = nil,
         clientTurnID: String? = nil,
         liveOwner: LiveOwnerAnswerScope? = nil,
+        deliveryChannel: String? = nil,
+        replacesTurnID: String? = nil,
+        retry: Bool = false,
+        statusOnly: Bool = false,
+        ownerLease: AccountLease? = nil,
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
         var payload: [String: Any] = [
@@ -8854,8 +8866,18 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
            !viewerFamilyMemberID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             payload["viewerFamilyMemberID"] = viewerFamilyMemberID
         }
+        if let deliveryChannel {
+            guard let lease = liveOwner?.lease ?? ownerLease, lease.subjectId == userId,
+                  digitalHumanId == userId, personaScope == "personal", viewerFamilyMemberID == nil,
+                  productSessionID != nil, clientTurnID != nil else {
+                completion(.failure(ClientError.accountScopeChanged)); return
+            }
+            payload["deliveryChannel"] = deliveryChannel
+            payload["replacesTurnId"] = replacesTurnID
+            if retry { payload["retry"] = true }
+        }
         guard let liveOwner else {
-            sendEchoAnswer(payload, completion: completion)
+            sendEchoAnswer(payload, lease: ownerLease, poll: statusOnly ? 1 : 0, completion: completion)
             return
         }
         guard liveOwner.lease.subjectId == userId, digitalHumanId == userId,
@@ -8863,7 +8885,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             completion(.failure(ClientError.accountScopeChanged))
             return
         }
-        prepareLiveOwnerAnswer(scope: liveOwner, payload: payload, canRefresh: true, completion: completion)
+        prepareLiveOwnerAnswer(scope: liveOwner, payload: payload, canRefresh: true,
+                               statusOnly: statusOnly, completion: completion)
     }
 
     struct LiveOwnerAnswerScope {
@@ -8875,6 +8898,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
     // only an expired decision, before the first POST, without changing that route.
     private func prepareLiveOwnerAnswer(
         scope: LiveOwnerAnswerScope, payload: [String: Any], canRefresh: Bool,
+        statusOnly: Bool,
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
         guard accountLeaseRuntime.validate(scope.lease, at: .request).allowed, scope.isCurrent() else {
@@ -8894,7 +8918,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                     switch result {
                     case .success:
                         self.prepareLiveOwnerAnswer(scope: scope, payload: payload,
-                            canRefresh: false, completion: completion)
+                            canRefresh: false, statusOnly: statusOnly, completion: completion)
                     case .failure(let error):
                         completion(.failure(error))
                     }
@@ -8916,31 +8940,93 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 states: ["source": canRefresh ? "currentPolicy" : "refreshedPolicy"],
                 correlations: ["turn": payload["clientTurnId"] as? String])
         }
-        sendEchoAnswer(payload, lease: scope.lease, decision: decision, completion: completion)
+        sendEchoAnswer(payload, lease: scope.lease, decision: decision, poll: statusOnly ? 1 : 0,
+                       isCurrent: scope.isCurrent, completion: completion)
     }
 
     private func sendEchoAnswer(
         _ payload: [String: Any], lease: AccountLease? = nil, decision: FeatureDecision? = nil,
+        poll: Int = 0, isCurrent: @escaping () -> Bool = { true },
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
+        let tracked = payload["deliveryChannel"] != nil
+        let key = payload.filter { ["userId","productSessionId","clientTurnId"].contains($0.key) }
+        func checkStatus() {
+            guard poll < 5 else { completion(.failure(EchoTurnFailure.unknown)); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (poll == 0 ? 0.2 : 1)) {
+                guard isCurrent(), let lease, self.accountLeaseRuntime.validate(lease, at: .request).allowed else {
+                    completion(.failure(ClientError.accountScopeChanged)); return
+                }
+                self.sendEchoAnswer(payload, lease: lease, decision: decision, poll: poll + 1,
+                                    isCurrent: isCurrent, completion: completion)
+            }
+        }
         requestJSON(
-            path: "/echo/answers",
+            path: poll == 0 ? "/echo/answers" : "/echo/answers/status",
             method: .post,
-            payload: payload,
+            payload: poll == 0 ? payload : key,
             authPolicy: .userRequired,
             applicationLease: lease,
             featureDecision: decision
         ) { result in
             switch result {
             case .success(let object):
+                if tracked, object["status"] as? String == "processing" { checkStatus(); return }
+                if tracked, object["status"] as? String == "failed" {
+                    completion(.failure(object["retryable"] as? Bool == true
+                        ? EchoTurnFailure.retryable : EchoTurnFailure.rejected))
+                    return
+                }
                 guard let answerJSON = object["answer"] as? [String: Any],
-                      let answer = EchoAnswer(json: answerJSON) else {
+                      var answer = EchoAnswer(json: answerJSON) else {
+                    if tracked { checkStatus(); return }
                     completion(.failure(ClientError.invalidJSONResponse))
                     return
                 }
+                if tracked {
+                    answer.shouldPlay = poll == 0 && object["shouldPlay"] as? Bool == true
+                }
                 completion(.success(answer))
             case .failure(let error):
+                if tracked {
+                    if case ClientError.backendError(let status?, _) = error, (400..<500).contains(status) {
+                        completion(.failure(error)); return
+                    }
+                    if let failure = error as? ClientError {
+                        switch failure {
+                        case .accountScopeChanged, .featurePolicyDenied, .userAuthenticationRequired:
+                            completion(.failure(failure)); return
+                        default: break
+                        }
+                    }
+                    checkStatus(); return
+                }
                 completion(.failure(error))
+            }
+        }
+    }
+
+    func reportEchoDelivery(lease: AccountLease, session: String, turn: String, answer: String,
+                            attempt: UUID? = nil, state: String, retry: Bool = true,
+                            completion: @escaping (Bool) -> Void = { _ in }) {
+        guard accountLeaseRuntime.validate(lease, at: .request).allowed else { completion(false); return }
+        var body: [String: Any] = [
+            "userId": lease.subjectId, "productSessionId": session, "clientTurnId": turn,
+            "answerId": answer, "channel": attempt == nil ? "text" : "live", "state": state
+        ]
+        body["playbackAttemptId"] = attempt?.uuidString
+        if state == "completed" { body["playedSegments"] = [0] }
+        requestJSON(path: "/echo/answers/delivery", method: .post, payload: body,
+                    authPolicy: .userRequired, applicationLease: lease,
+                    featureDecision: freshRequestFeatureDecision(for: .echoTextInput)) { result in
+            DispatchQueue.main.async {
+                if case .success(let object) = result {
+                    let context = object["conversationContext"] as? [String: Any]
+                    completion(object["state"] as? String == state && context?["source"] as? String == "server")
+                } else if retry {
+                    self.reportEchoDelivery(lease: lease, session: session, turn: turn, answer: answer,
+                                            attempt: attempt, state: state, retry: false, completion: completion)
+                } else { completion(false) }
             }
         }
     }

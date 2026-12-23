@@ -523,9 +523,7 @@ struct EchoLivePlaybackReceiptState: Equatable {
     private(set) var phase: DialogEngineDelegatedPlaybackPhase = .submitted
     private(set) var replyID: String? = nil
 
-    var didStart: Bool {
-        phase == .audioStarted
-    }
+    private(set) var didStart = false
 
     @discardableResult
     mutating func acknowledgeStart(for callbackRoute: EchoLiveAudioRoute) -> Bool {
@@ -534,12 +532,19 @@ struct EchoLivePlaybackReceiptState: Equatable {
             || phase == .providerAccepted
             || phase == .synthesisEnded else { return false }
         phase = .audioStarted
+        didStart = true
         return true
     }
 
     func canComplete(for callbackRoute: EchoLiveAudioRoute) -> Bool {
         guard callbackRoute == route else { return false }
-        return phase == .audioFinished
+        return didStart && phase == .audioFinished
+    }
+
+    mutating func acknowledgeTencentCompletion() -> Bool {
+        guard route == .tencentDigitalHuman, phase == .audioStarted, didStart else { return false }
+        phase = .audioFinished
+        return true
     }
 
     @discardableResult
@@ -568,6 +573,7 @@ struct EchoLivePlaybackReceiptState: Equatable {
                     || phase == .audioStarted
                     || phase == .synthesisEnded else { return false }
             phase = .audioStarted
+            didStart = true
             return true
         case .synthesisEnded(let nextReplyID):
             guard matches(nextReplyID),
@@ -577,7 +583,7 @@ struct EchoLivePlaybackReceiptState: Equatable {
             phase = .synthesisEnded
             return true
         case .audioFinished(let nextReplyID):
-            guard matches(nextReplyID),
+            guard didStart, matches(nextReplyID),
                   phase == .providerAccepted
                     || phase == .audioStarted
                     || phase == .synthesisEnded
@@ -617,6 +623,50 @@ private struct EchoLivePlaybackReceipt {
     let lifecycleToken: DigitalHumanLifecycleToken
     let submittedAt: Date
     let answerCharacterCount: Int
+    var delivery: EchoLiveTurnDelivery?
+}
+
+/// Serialize the terminal receipt behind the matching player-start acknowledgement.
+private final class EchoLiveTurnDelivery {
+    let lease: AccountLease
+    let session: String
+    let turn: String
+    let answer: String
+    let text: String
+    let sealed: LiveSealedQuestion?
+    private let attempt = UUID()
+    private var started = false
+    private var startAcknowledged: Bool?
+    private var terminal: String?
+
+    init(lease: AccountLease, session: String, turn: String, answer: String,
+         text: String, sealed: LiveSealedQuestion?) {
+        self.lease = lease; self.session = session; self.turn = turn
+        self.answer = answer; self.text = text; self.sealed = sealed
+    }
+
+    func start() {
+        guard !started, terminal == nil else { return }
+        started = true
+        DreamJourneyBackendClient.shared.reportEchoDelivery(lease: lease, session: session, turn: turn,
+            answer: answer, attempt: attempt, state: "started") { [self] acknowledged in
+            startAcknowledged = acknowledged
+            if let terminal { report(acknowledged ? terminal : "interrupted") }
+        }
+    }
+
+    func finish(completed: Bool) {
+        guard terminal == nil else { return }
+        let state = !started ? "notStarted" : (completed ? "completed" : "interrupted")
+        terminal = state
+        if !started { report(state) }
+        else if let startAcknowledged { report(startAcknowledged ? state : "interrupted") }
+    }
+
+    private func report(_ state: String) {
+        DreamJourneyBackendClient.shared.reportEchoDelivery(lease: lease, session: session, turn: turn,
+            answer: answer, attempt: attempt, state: state)
+    }
 }
 
 private struct EchoRoleVoiceProfileSelection {
@@ -671,8 +721,20 @@ struct EchoRecentConversationBuffer: Equatable {
     static let maximumTurnCharacters = 500
     static let maximumTotalCharacters = 2_400
 
+    static func excessCharacters(in question: String) -> Int {
+        max(0, question.unicodeScalars.count - 2000)
+    }
+
     private(set) var turns: [EchoConversationTurn] = []
     private(set) var productSessionID = UUID().uuidString
+    private(set) var pendingLiveTurn: String?
+    mutating func beginLiveTurn(_ id: String, replacing: Bool = true) -> String? {
+        defer { pendingLiveTurn = id }
+        return replacing && pendingLiveTurn != id ? pendingLiveTurn : nil
+    }
+    mutating func endLiveTurn(_ id: String) {
+        if pendingLiveTurn == id { pendingLiveTurn = nil }
+    }
 
     mutating func startUserTurn(_ rawText: String) -> [EchoConversationTurn] {
         let priorTurns = turns
@@ -684,9 +746,10 @@ struct EchoRecentConversationBuffer: Equatable {
         append(role: .assistant, text: rawText)
     }
 
-    mutating func reset() {
+    mutating func reset(productSessionID: String = UUID().uuidString) {
+        pendingLiveTurn = nil
         turns.removeAll(keepingCapacity: true)
-        productSessionID = UUID().uuidString
+        self.productSessionID = productSessionID
     }
 
     private mutating func append(role: EchoConversationTurn.Role, text rawText: String) {
@@ -1828,6 +1891,7 @@ final class EchoLiveMemoryCaptureCoordinator {
     private var recoveryAccepted = false
     private var recoveryNegotiationInFlight = false
     private var recoveryProgress: OwnerTruthLiveRecoveryProgress?
+    private var recoveryRenewalRejected = false
     private var recoveryPublicationAuthorized = false
     private var recoveryOperationID: UUID?
     private var recoveryTimeout: DispatchWorkItem?
@@ -1931,6 +1995,7 @@ final class EchoLiveMemoryCaptureCoordinator {
     private var isAcknowledgingInFlightTurn = false
     private var closeRequestPersisted = false
     private var closeWatermarkPersisted = false
+    private(set) var restoredLocalClose = false
     private var closeIntentPersisted = false
     private var closeIntentPersistenceInFlight = false
     private var isCaptureOpen = true
@@ -1983,7 +2048,23 @@ final class EchoLiveMemoryCaptureCoordinator {
     var onCaptureOwnershipReleaseEligibilityChange: (() -> Void)?
 
     var acceptsTurns: Bool {
-        isCaptureOpen && !isFinishing && !isChatOnly
+        isCaptureOpen && !isFinishing && !isChatOnly && !recoveryInputClosed
+    }
+
+    var recoveryInputClosed: Bool {
+        if recoveryRenewalRejected { return true }
+        guard let progress = recoveryProgress else { return false }
+        if progress.state == .repairing || progress.state == .frozen { return true }
+        guard let raw = progress.observationBudget?.leaseDeadline else { return false }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let deadline = formatter.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { return true }
+        return deadline <= liveAuthorityNow()
+    }
+
+    var canDetachAfterLocalClose: Bool {
+        isFinishing && closeWatermarkPersisted && unsavedTurns.isEmpty && pendingPersistenceCount == 0
+            && pendingCanonicalHandoffCount == 0 && pendingCanonicalRecoveryCount == 0
     }
 
     var acceptsCanonicalTranscriptIngress: Bool {
@@ -2295,10 +2376,10 @@ final class EchoLiveMemoryCaptureCoordinator {
         persistFollowUpThenBeginObservation(reviewBatchID: reviewBatchID)
     }
 
-    func appendOwnerTurn(_ text: String) {
+    func appendOwnerTurn(_ text: String, explicitSubmission: Bool = false) {
         guard acceptsTurns, let normalized = normalizedTurn(text) else { return }
         let now = Date()
-        if normalized == lastOwnerText,
+        if !explicitSubmission, normalized == lastOwnerText,
            let lastOwnerTurnAt,
            now.timeIntervalSince(lastOwnerTurnAt) <= Self.duplicateOwnerTurnWindow {
             return
@@ -2638,6 +2719,7 @@ final class EchoLiveMemoryCaptureCoordinator {
         isFinishing = true
         isCaptureOpen = false
         closeRequestPersisted = true
+        restoredLocalClose = true
         closeIntentPersisted = true
         didRequestEnd = true
         switch checkpoint.phase {
@@ -2692,6 +2774,7 @@ final class EchoLiveMemoryCaptureCoordinator {
             isFinishing = snapshot.isClosing
             isCaptureOpen = !snapshot.isClosing
             closeRequestPersisted = snapshot.closeRequestedLastClientSequenceNumber != nil
+            restoredLocalClose = snapshot.isClosing && closeRequestPersisted
             closeIntentPersisted = snapshot.isClosing
             isRestoringLegacyClosingOutbox = snapshot.isClosing && !recoveryAccepted
             if recoveryAccepted { scheduleRecoveryPulse(after: 0) }
@@ -2891,6 +2974,7 @@ final class EchoLiveMemoryCaptureCoordinator {
                 switch result {
                 case .success:
                     self.closeWatermarkPersisted = true
+                    self.onCaptureOwnershipReleaseEligibilityChange?()
                     self.scheduleRecoveryPulse(after: 0)
                     self.armClosingProgressDeadline(stage: "closeWatermarkPersisted")
                     self.ensureNaturalInputSession()
@@ -2947,7 +3031,7 @@ final class EchoLiveMemoryCaptureCoordinator {
                     self.applyCanonicalCoverage(snapshot, stage: "closeIntentPersisted")
                     self.applyPendingTurns(snapshot)
                     self.closeIntentPersisted = true
-                    self.scheduleRecoveryPulse(after: 0)
+                    if !self.recoveryRenewalRejected { self.scheduleRecoveryPulse(after: 0) }
                     self.durableCaptureHandoffComplete =
                         snapshot.pendingCloseManifestHandoffCount == 0
                         && self.pendingCanonicalHandoffCount == 0
@@ -3567,10 +3651,10 @@ final class EchoLiveMemoryCaptureCoordinator {
         authority: OwnerTruthInterviewNaturalInputRequestAuthority, vaultID: OwnerTruthVaultID,
         sessionID: OwnerTruthRecordID, operation: UUID) {
         let final = closeRequestPersisted ? lastClientSequenceNumber : nil
-        let needsClose = (closeIntentPersisted || recoveryGracefulStopPersisted) && (recoveryProgress?.state == .collecting
+        let needsClose = !recoveryInputClosed && (closeIntentPersisted || recoveryGracefulStopPersisted) && (recoveryProgress?.state == .collecting
             || recoveryProgress?.state == .disconnected
             || (final != nil && recoveryProgress?.finalSequence == nil))
-        let action = needsClose ? "close" : (isFinishing ? "status" : "heartbeat")
+        let action = needsClose ? "close" : (isFinishing || recoveryInputClosed ? "status" : "heartbeat")
         client.controlOwnerTruthLiveRecovery(authority: authority, vaultID: vaultID,
             sessionID: sessionID, generation: 1, action: action, finalSequence: needsClose ? final : nil,
             rangeOffset: 0, expectedVersion: nil) { [weak self] result in
@@ -3578,7 +3662,19 @@ final class EchoLiveMemoryCaptureCoordinator {
                 guard let self, self.recoveryOperationID == operation,
                       self.accountLeaseRuntime.validate(self.accountLease, at: .commit).allowed else { return }
                 switch result {
-                case .failure: self.finishRecoveryOperation(operation, delay: self.isFinishing ? 5 : 20)
+                case .failure(let error):
+                    if action != "status",
+                       case DreamJourneyBackendClient.ClientError.backendError(409, let context) = error,
+                       context.code == "activityLeaseExpired" || context.code == "closedGenerationCannotRenew" {
+                        self.recoveryRenewalRejected = true
+                        self.finish()
+                        self.onCaptureOwnershipReleaseEligibilityChange?()
+                        // The persisted close watermark wakes status immediately.
+                        // If it is delayed or already persisted, keep a bounded fallback.
+                        self.finishRecoveryOperation(operation, delay: 5)
+                        return
+                    }
+                    self.finishRecoveryOperation(operation, delay: self.isFinishing ? 5 : 20)
                 case .success(let progress):
                     let store = self.liveTurnOutboxStore, lease = self.accountLease, session = self.productSessionID
                     self.persistenceQueue.async { [weak self] in
@@ -3589,6 +3685,10 @@ final class EchoLiveMemoryCaptureCoordinator {
                                 self.state = .statusUnknown; self.finishRecoveryOperation(operation, delay: 5); return
                             }
                             self.recoveryProgress = progress
+                            if self.recoveryInputClosed && !self.isFinishing {
+                                self.finish()
+                                self.onCaptureOwnershipReleaseEligibilityChange?()
+                            }
                             if self.inFlightTurn == nil, !self.isAcknowledgingInFlightTurn {
                                 _ = self.naturalInputUseCase?.bindRecoverySession(progress)
                             }
@@ -7105,6 +7205,28 @@ final class EchoViewController: UIViewController {
     private var currentLiveMemoryCapturePresentationCoordinatorID: UUID?
     private var transcriptEntries: [(text: String, isUser: Bool)] = []
     private var recentEchoConversation = EchoRecentConversationBuffer()
+    private var typedRetry: (session: String, question: String, turn: String, statusOnly: Bool)?
+    private var retryLiveTurn: (() -> Void)? {
+        didSet { if isViewLoaded { retryLiveButton.isHidden = retryLiveTurn == nil } }
+    }
+    private var interruptedTurnAwaitingCapture: String?
+    private lazy var retryLiveButton: UIButton = {
+        let button = UIButton(type: .system)
+        button.setTitle("重试这句", for: .normal)
+        button.accessibilityIdentifier = "echoRetryLiveAnswer"
+        button.tintColor = DJDesignTokens.Color.accentDeep
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isHidden = true
+        button.addTarget(self, action: #selector(retryLiveAnswer), for: .touchUpInside)
+        return button
+    }()
+
+    @objc private func retryLiveAnswer() {
+        guard let action = retryLiveTurn else { return }
+        retryLiveTurn = nil
+        action()
+    }
+    private var pendingMessageCenterLease: AccountLease?
     private var pendingAIText: String? {
         didSet {
             if let text = pendingAIText, !text.isEmpty, isViewLoaded {
@@ -7149,13 +7271,17 @@ final class EchoViewController: UIViewController {
     private var isUserControlledLiveSessionOpen = false {
         didSet {
             if isUserControlledLiveSessionOpen && !oldValue {
-                transcriptEntries.removeAll()
-                quoteLabel.beginReply()
-                quoteLabel.text = nil
+                if liveMemoryCaptureCoordinator?.acceptsTurns != true {
+                    transcriptEntries.removeAll()
+                    quoteLabel.beginReply()
+                    quoteLabel.text = nil
+                }
                 composer.field.resignFirstResponder()
             }
             if isViewLoaded { updateOwnerTruthInterviewNaturalInputProductEntryVisibility() }
             if !isUserControlledLiveSessionOpen {
+                retryLiveTurn = nil
+                interruptedTurnAwaitingCapture = nil
                 livePathWatch = nil
                 isLiveVoiceTransportSuspended = false
                 cancelLiveSessionLimit()
@@ -7163,7 +7289,7 @@ final class EchoViewController: UIViewController {
                 cancelLivePlaybackReceipt(reason: "liveSessionClosed")
                 activeLiveAudioRouteLease = nil
                 liveProductSessionID = nil
-                recentEchoConversation.reset()
+                if oldValue { recentEchoConversation.reset() }
             }
         }
     }
@@ -7172,7 +7298,13 @@ final class EchoViewController: UIViewController {
     /// transport instead of accidentally committing the whole conversation.
     private var isLiveVoiceTransportSuspended = false {
         didSet {
-            if isLiveVoiceTransportSuspended { livePathWatch = nil }
+            if isLiveVoiceTransportSuspended {
+                livePathWatch = nil
+                retryLiveTurn = nil
+                interruptedTurnAwaitingCapture = nil
+                cancelLivePlaybackReceipt(reason: "liveTransportSuspended")
+                if let turn = recentEchoConversation.pendingLiveTurn { recentEchoConversation.endLiveTurn(turn) }
+            }
             if isViewLoaded { endSuspendedLiveButton.isHidden = !canEndSuspendedLive }
         }
     }
@@ -7763,8 +7895,6 @@ final class EchoViewController: UIViewController {
             guard let self, !self.isUserControlledLiveSessionOpen,
                   self.isOwnerTruthInterviewNaturalInputProductPolicyPermitted else { return }
             self.beginEchoTextQuestion(text)
-            self.composer.field.text = ""
-            self.composer.field.resignFirstResponder()
         }
         conversationContent.addSubview(quoteBubble)
         conversationContent.addSubview(voiceStatusView)
@@ -7790,8 +7920,13 @@ final class EchoViewController: UIViewController {
         }
         view.addSubview(micRingView)
         view.addSubview(micButton)
+        view.addSubview(retryLiveButton)
         view.addSubview(endSuspendedLiveButton)
         NSLayoutConstraint.activate([
+            retryLiveButton.trailingAnchor.constraint(equalTo: micButton.leadingAnchor, constant: -16),
+            retryLiveButton.centerYAnchor.constraint(equalTo: micButton.centerYAnchor),
+            retryLiveButton.widthAnchor.constraint(equalToConstant: 88),
+            retryLiveButton.heightAnchor.constraint(equalToConstant: 48),
             endSuspendedLiveButton.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 16),
             endSuspendedLiveButton.centerYAnchor.constraint(equalTo: micButton.centerYAnchor),
             endSuspendedLiveButton.widthAnchor.constraint(equalToConstant: 64),
@@ -8051,8 +8186,10 @@ final class EchoViewController: UIViewController {
         }
 
         viewModel.onTranscriptAppend = { [weak self] text, isUser in
+            let scene = self?.recentEchoConversation.productSessionID
             DispatchQueue.main.async {
                 guard let self,
+                      self.recentEchoConversation.productSessionID == scene,
                       let accountLease,
                       self.validateEchoAccountLease(
                         at: .ui,
@@ -8123,7 +8260,63 @@ final class EchoViewController: UIViewController {
     }
 
     @objc private func messageCenterBellTapped() {
-        InAppMessageCenterPresentation.present(from: self)
+        guard isUserControlledLiveSessionOpen || isTypedEchoConversationOpen
+                || activeVoiceLaunchAttempt?.isActive == true else {
+            InAppMessageCenterPresentation.present(from: self)
+            return
+        }
+        let alert = UIAlertController(title: "结束本次对话并查看消息？", message: nil, preferredStyle: .alert)
+        let keep = UIAlertAction(title: "继续对话", style: .cancel)
+        alert.addAction(keep)
+        alert.preferredAction = keep
+        alert.addAction(UIAlertAction(title: "结束并查看", style: .default) { [weak self] _ in
+            guard let self, let lease = self.echoAccountLease else { return }
+            self.pendingMessageCenterLease = lease
+            if self.isTypedEchoConversationOpen && self.activeVoiceLaunchAttempt?.isActive != true {
+                self.finishTypedEchoConversation()
+            } else { self.stopVoiceCapture() }
+            self.openMessagesAfterLocalClose()
+        })
+        present(alert, animated: true)
+    }
+
+    private func openMessagesAfterLocalClose() {
+        guard let lease = pendingMessageCenterLease, liveMemoryCaptureCoordinator == nil,
+              !isUserControlledLiveSessionOpen, !isStoppingVoiceCaptureManually,
+              validateEchoAccountLease(at: .ui, expected: lease, reason: "messageCenter") else { return }
+        pendingMessageCenterLease = nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.echoAccountLease == lease, self.view.window != nil,
+                  !self.isUserControlledLiveSessionOpen, self.liveMemoryCaptureCoordinator == nil else { return }
+            InAppMessageCenterPresentation.present(from: self)
+        }
+    }
+
+    private func readyForEchoInput(voicePreflight: Bool = false) -> Bool {
+        guard !isStoppingVoiceCaptureManually else { return false }
+        guard let capture = liveMemoryCaptureCoordinator else { return true }
+        if capture.restoredLocalClose {
+            // Keep the old disk recovery attached if the next launch is denied.
+            if !voicePreflight { detachRestoredCapture(capture) }
+            return true
+        }
+        if capture.recoveryInputClosed { finishLiveMemoryCaptureIfNeeded() }
+        if capture.canDetachAfterLocalClose || capture.canReleaseCaptureOwnership {
+            releaseLiveMemoryCaptureCoordinatorIfSafe(capture, coordinatorID: capture.id)
+            return liveMemoryCaptureCoordinator == nil
+        }
+        if capture.acceptsTurns || (capture.isChatOnly && isUserControlledLiveSessionOpen) { return true }
+        renderVoiceStatus(text: "上一场对话正在保存，请稍后再试", isVisible: true,
+                          accessibilityIdentifier: "echoLocalHandoffPending")
+        return false
+    }
+
+    private func detachRestoredCapture(_ capture: EchoLiveMemoryCaptureCoordinator) {
+        guard capture.restoredLocalClose, liveMemoryCaptureCoordinator === capture else { return }
+        closeCanonicalTranscriptIngress()
+        liveMemoryCaptureCoordinator = nil
+        currentLiveMemoryCapturePresentationCoordinatorID = nil
+        releaseLiveMemoryCaptureCoordinatorIfSafe(capture, coordinatorID: capture.id)
     }
 
     private func observeEchoAccountLifecycle() {
@@ -8239,6 +8432,15 @@ final class EchoViewController: UIViewController {
         publicationObservers.removeAll()
         observedPublicationSessionID = nil
         lastOrganizationPresentation = nil
+        typedRetry = nil
+        pendingMessageCenterLease = nil
+        isUserControlledLiveSessionOpen = false
+        isStoppingVoiceCaptureManually = false
+        finishLiveMemoryCaptureIfNeeded()
+        liveMemoryCaptureCoordinator = nil
+        currentLiveMemoryCapturePresentationCoordinatorID = nil
+        closeConversationSheet()
+        quoteLabel.text = nil
         recentEchoConversation.reset()
         resetDigitalHumanReplyDispatchState()
         echoRuntimeDiagnosticsPanelLabel.text = ""
@@ -8294,6 +8496,10 @@ final class EchoViewController: UIViewController {
         publicationObservers.removeAll()
         observedPublicationSessionID = nil
         lastOrganizationPresentation = nil
+        typedRetry = nil
+        pendingMessageCenterLease = nil
+        if isUserControlledLiveSessionOpen { stopVoiceCapture() }
+        else { finishLiveMemoryCaptureIfNeeded() }
         recentEchoConversation.reset()
         viewModel.resetTransientStateForAccountRebind()
         if isEchoDelayedReplyProductEnabled, let echoAccountLease {
@@ -8403,6 +8609,10 @@ final class EchoViewController: UIViewController {
         invalidateDigitalHumanInteraction(reason: "appLifecycle:\(reason)")
         activeVoiceInteractionLifecycleToken = nil
         isSuspendedByAppLifecycle = true
+        if !isUserControlledLiveSessionOpen, let retry = typedRetry, retry.statusOnly,
+           retry.session == recentEchoConversation.productSessionID, composer.field.text?.isEmpty != false {
+            composer.field.text = retry.question
+        }
         if isUserControlledLiveSessionOpen {
             isLiveVoiceTransportSuspended = true
         }
@@ -9747,11 +9957,12 @@ final class EchoViewController: UIViewController {
             }
         case .error(let message):
             renderVoiceStatus(text: message, isVisible: true)
+            let connected = isUserControlledLiveSessionOpen && !isLiveVoiceTransportSuspended
             configureMicButton(
-                systemName: "mic.fill",
+                systemName: connected ? "stop.fill" : "mic.fill",
                 backgroundColor: DJDesignTokens.Color.accentDeep,
                 isEnabled: true,
-                accessibilityLabel: "重新开始语音"
+                accessibilityLabel: connected ? "结束本次实时对话" : "重新开始语音"
             )
             setMicPulse(active: false)
         }
@@ -9921,7 +10132,8 @@ final class EchoViewController: UIViewController {
         route: EchoLiveAudioRoute,
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
-        answerCharacterCount: Int
+        answerCharacterCount: Int,
+        delivery: EchoLiveTurnDelivery? = nil
     ) {
         switch route {
         case .volcengineLocalTTS, .tencentDigitalHuman:
@@ -9937,7 +10149,8 @@ final class EchoViewController: UIViewController {
             turnID: turnID,
             lifecycleToken: lifecycleToken,
             submittedAt: Date(),
-            answerCharacterCount: max(0, answerCharacterCount)
+            answerCharacterCount: max(0, answerCharacterCount),
+            delivery: delivery
         )
         pendingLivePlaybackReceipt = receipt
         scheduleLivePlaybackAcceptanceTimeout(receiptID: receipt.id)
@@ -9966,6 +10179,10 @@ final class EchoViewController: UIViewController {
         livePlaybackTerminalWatchdogWorkItem = nil
         guard let receipt = pendingLivePlaybackReceipt else { return }
         pendingLivePlaybackReceipt = nil
+        receipt.delivery?.finish(completed: false)
+        if receipt.delivery != nil, receipt.state.didStart {
+            quoteLabel.text = transcriptEntries.last(where: { !$0.isUser })?.text
+        }
         PrivacySafeDiagnostics.log(
             subsystem: "Echo",
             event: "livePlaybackReceiptCancelled",
@@ -10008,6 +10225,14 @@ final class EchoViewController: UIViewController {
         )
     }
 
+    private func showLivePlaybackStart(_ receipt: EchoLivePlaybackReceipt) {
+        guard let delivery = receipt.delivery else { return }
+        delivery.start()
+        // A visible subtitle is ephemeral until this attempt really finishes.
+        quoteLabel.beginReply()
+        quoteLabel.text = delivery.text
+    }
+
     private func acknowledgeLivePlaybackStarted(route: EchoLiveAudioRoute) {
         guard var receipt = pendingLivePlaybackReceipt,
               receipt.state.acknowledgeStart(for: route),
@@ -10018,6 +10243,7 @@ final class EchoViewController: UIViewController {
             return
         }
         pendingLivePlaybackReceipt = receipt
+        showLivePlaybackStart(receipt)
         scheduleLivePlaybackTerminalWatchdog(receiptID: receipt.id)
         PrivacySafeDiagnostics.log(
             subsystem: "Echo",
@@ -10067,6 +10293,24 @@ final class EchoViewController: UIViewController {
         livePlaybackTerminalWatchdogWorkItem?.cancel()
         livePlaybackTerminalWatchdogWorkItem = nil
         pendingLivePlaybackReceipt = nil
+        if let delivery = receipt.delivery {
+            guard delivery.lease == echoAccountLease, delivery.session == liveProductSessionID,
+                  digitalHumanConversation.currentTurnID == receipt.turnID,
+                  isCurrentDigitalHumanLifecycleToken(receipt.lifecycleToken, reason: "liveTurnComplete"),
+                  delivery.sealed.map({ DialogEngineManager.shared.isCurrentSealedQuestion($0) }) ?? true
+            else { delivery.finish(completed: false); return false }
+            delivery.finish(completed: true)
+            if let question = delivery.sealed {
+                liveMemoryCaptureCoordinator?.appendCanonicalTurn(NativeLiveCanonicalTranscriptEvent(
+                    canonicalTurnID: question.engine.uuidString.lowercased() + ":assistant:" + question.requestID.uuidString,
+                    role: .assistant, text: delivery.text, finality: .complete, finalityEvidence: .confirmed,
+                    evidenceSource: .assistantStream, sealing: .observeAndSeal, capturedAt: Date()))
+            } else {
+                captureLiveAssistantTurn(delivery.text)
+            }
+            recentEchoConversation.appendAssistantTurn(delivery.text)
+            viewModel.recordDeliveredReply(delivery.text)
+        }
         PrivacySafeDiagnostics.log(
             subsystem: "Echo",
             event: "livePlaybackCompleted",
@@ -10110,6 +10354,7 @@ final class EchoViewController: UIViewController {
             return
         }
 
+        let wasPlaying = receipt.state.didStart
         guard receipt.state.apply(progress, callbackRoute: route) else {
             PrivacySafeDiagnostics.log(
                 subsystem: "Echo",
@@ -10132,6 +10377,7 @@ final class EchoViewController: UIViewController {
         }
         pendingLivePlaybackReceipt = receipt
 
+        if !wasPlaying && receipt.state.didStart { showLivePlaybackStart(receipt) }
         switch progress {
         case .providerAccepted,
              .audioActivityObserved,
@@ -10348,7 +10594,10 @@ final class EchoViewController: UIViewController {
             return
         }
         let phaseBefore = viewModel.turnPhase
-        viewModel.fail("本轮语音播放未完成，请结束本轮后重试")
+        liveLimitAwaitingReply = false
+        interruptedTurnAwaitingCapture = nil
+        if !DialogEngineManager.shared.isDialogActive { isLiveVoiceTransportSuspended = true }
+        viewModel.fail("语音未恢复，请检查麦克风")
         let phaseAfter = viewModel.turnPhase
         var states = [
             "route": route.diagnosticCode,
@@ -10594,6 +10843,7 @@ final class EchoViewController: UIViewController {
                 "lifecycleGeneration": String(receipt.lifecycleToken.generation),
             ]
         )
+        interruptedTurnAwaitingCapture = receipt.turnID
         recoverLiveCaptureAfterPlaybackFailure(
             route: route,
             lifecycleToken: lifecycleToken,
@@ -10611,6 +10861,8 @@ final class EchoViewController: UIViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self,
                   self.isUserControlledLiveSessionOpen,
+                  self.interruptedTurnAwaitingCapture == receipt.turnID,
+                  !self.isLiveVoiceTransportSuspended,
                   self.isCurrentDigitalHumanLifecycleToken(
                     lifecycleToken,
                     reason: "recoverLiveCaptureAfterPlaybackFailure"
@@ -10642,24 +10894,6 @@ final class EchoViewController: UIViewController {
             }
 
             let phaseBeforeListening = self.viewModel.turnPhase
-            guard self.viewModel.resumeVoiceInteractionAfterReplyInterruption(
-                accountLease: accountLease
-            ) else {
-                self.failLiveCaptureRecovery(
-                    receipt: receipt,
-                    route: route,
-                    lifecycleToken: lifecycleToken,
-                    cause: cause,
-                    reason: "listeningTransitionRejected"
-                )
-                return
-            }
-            self.logLiveTurnPhaseTransition(
-                receipt: receipt,
-                cause: cause,
-                phaseBefore: phaseBeforeListening,
-                phaseAfter: self.viewModel.turnPhase
-            )
             guard self.prepareEchoCaptureAudioSession(reason: "livePlaybackFailureRecovery") else {
                 self.failLiveCaptureRecovery(
                     receipt: receipt,
@@ -10686,6 +10920,24 @@ final class EchoViewController: UIViewController {
                 )
                 return
             }
+            guard self.viewModel.resumeVoiceInteractionAfterReplyInterruption(
+                accountLease: accountLease
+            ) else {
+                self.failLiveCaptureRecovery(
+                    receipt: receipt,
+                    route: route,
+                    lifecycleToken: lifecycleToken,
+                    cause: cause,
+                    reason: "listeningTransitionRejected"
+                )
+                return
+            }
+            self.logLiveTurnPhaseTransition(
+                receipt: receipt,
+                cause: cause,
+                phaseBefore: phaseBeforeListening,
+                phaseAfter: self.viewModel.turnPhase
+            )
             guard self.viewModel.turnPhase == .listening else {
                 self.failLiveCaptureRecovery(
                     receipt: receipt,
@@ -10696,6 +10948,8 @@ final class EchoViewController: UIViewController {
                 )
                 return
             }
+            self.interruptedTurnAwaitingCapture = nil
+            self.liveLimitAwaitingReply = false
             self.armLiveUserInactivityTimeout(reason: "playbackStartTimeoutRecovery")
             self.renderVoiceStatus(
                 text: "正在聆听",
@@ -14136,6 +14390,13 @@ final class EchoViewController: UIViewController {
     private func beginEchoTextQuestion(_ rawQuestion: String) {
         guard !isUserControlledLiveSessionOpen else { return }
         let question = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excess = EchoRecentConversationBuffer.excessCharacters(in: question)
+        guard excess == 0 else {
+            if composer.field.text?.isEmpty != false { composer.field.text = rawQuestion }
+            renderVoiceStatus(text: "超过 2000 字上限 \(excess) 字，请缩短后再试", isVisible: true,
+                              accessibilityIdentifier: "echoTextQuestionTooLong")
+            return
+        }
         guard !question.isEmpty else {
             renderVoiceStatus(
                 text: "请输入想问的内容",
@@ -14144,6 +14405,7 @@ final class EchoViewController: UIViewController {
             )
             return
         }
+        guard readyForEchoInput(), viewModel.turnPhase != .thinking else { return }
         if !isTypedEchoConversationOpen {
             transcriptEntries.removeAll(); quoteLabel.text = ""; quoteLabel.beginReply()
             refreshConversationSheet()
@@ -14220,6 +14482,8 @@ final class EchoViewController: UIViewController {
             accountLease: accountLease,
             resourceOwnerId: accountLease.subjectId,
             roleContextKey: digitalHumanRuntimeContextKey(for: context),
+            replayingQuestion: typedRetry?.session == recentEchoConversation.productSessionID
+                && typedRetry?.question == question,
             allowsDelayedReply: isEchoDelayedReplyProductEnabled
         )
         releaseEchoAudioOwnerLease(
@@ -14235,9 +14499,16 @@ final class EchoViewController: UIViewController {
             activeVoiceInteractionLifecycleToken = nil
             return
         }
-        if source == "typed", routeDecision.route == .ownerPrivate {
+        let retry = typedRetry.flatMap { $0.session == recentEchoConversation.productSessionID
+            && $0.question == question ? $0 : nil }
+        typedRetry = nil
+        if source == "typed" {
+            composer.field.text = ""
+            composer.field.resignFirstResponder()
+        }
+        if source == "typed", routeDecision.route == .ownerPrivate, retry == nil {
             beginLiveMemoryCaptureIfNeeded(accountLease: accountLease)
-            captureLiveOwnerTurn(question)
+            liveMemoryCaptureCoordinator?.appendOwnerTurn(question, explicitSubmission: true)
             updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
         }
 
@@ -14301,9 +14572,11 @@ final class EchoViewController: UIViewController {
             isVisible: true,
             accessibilityIdentifier: "echoBackendAnswerLoading"
         )
-        let recentTurns = recentEchoConversation.startUserTurn(question)
+        let recentTurns = retry == nil ? recentEchoConversation.startUserTurn(question) : []
         let productSessionID = recentEchoConversation.productSessionID
-        let clientTurnID = UUID().uuidString
+        let clientTurnID = retry?.turn ?? UUID().uuidString
+        let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
+        if personal { typedRetry = (productSessionID, question, clientTurnID, true) }
         DreamJourneyBackendClient.shared.requestEchoAnswer(
             userId: expectedIdentity.userId,
             query: question,
@@ -14314,10 +14587,15 @@ final class EchoViewController: UIViewController {
             viewerFamilyMemberID: context.isSelfAssistant ? nil : context.ownerId,
             recentTurns: recentTurns,
             productSessionID: productSessionID,
-            clientTurnID: clientTurnID
+            clientTurnID: clientTurnID,
+            deliveryChannel: personal ? "text" : nil,
+            retry: retry?.statusOnly == false,
+            statusOnly: retry?.statusOnly == true,
+            ownerLease: personal ? accountLease : nil
         ) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self,
+                      self.recentEchoConversation.productSessionID == productSessionID,
                       self.validateEchoAccountLease(
                           at: .ui,
                           expected: accountLease,
@@ -14349,13 +14627,22 @@ final class EchoViewController: UIViewController {
                         memoryGapHandoff: memoryGapHandoff,
                         context: context
                     )
-                    self.captureLiveAssistantTurn(replyText)
-                    guard self.viewModel.receiveAIReply(replyText) else {
+                    guard !personal || (self.view.window != nil && !self.isSuspendedByAppLifecycle),
+                          self.viewModel.receiveAIReply(replyText, deferTranscript: personal) else {
+                        if personal, self.composer.field.text?.isEmpty != false { self.composer.field.text = rawQuestion }
                         self.activeVoiceInteractionLifecycleToken = nil
                         self.viewModel.fail("本轮回响状态已变化，请重新提问")
                         return
                     }
+                    if personal {
+                        self.typedRetry = nil
+                        self.appendTranscript(text: replyText, isUser: false)
+                        self.viewModel.recordDeliveredReply(replyText, appendTranscript: false)
+                        DreamJourneyBackendClient.shared.reportEchoDelivery(lease: accountLease,
+                            session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed")
+                    }
                     self.recentEchoConversation.appendAssistantTurn(replyText)
+                    self.captureLiveAssistantTurn(replyText)
                     PrivacySafeDiagnostics.log(
                         subsystem: "Echo",
                         event: "backendAnswerReceived",
@@ -14375,11 +14662,23 @@ final class EchoViewController: UIViewController {
                         accountLease: accountLease,
                         source: "backendEchoAnswer"
                     )
-                case .failure:
+                case .failure(let error):
+                    self.typedRetry = nil
+                    if personal, let failure = error as? DreamJourneyBackendClient.EchoTurnFailure,
+                       failure != .rejected {
+                        self.typedRetry = (productSessionID, question, clientTurnID, failure == .unknown)
+                    }
+                    if self.composer.field.text?.isEmpty != false { self.composer.field.text = rawQuestion }
                     self.activeVoiceInteractionLifecycleToken = nil
-                    self.viewModel.fail("回响连接失败，请稍后重试")
+                    let message: String
+                    switch self.typedRetry?.statusOnly {
+                    case true: message = "回答状态待确认，再次发送可查询结果"
+                    case false: message = "问题已记录，回答失败，可重试"
+                    case nil: message = "本次未能收到回答，请检查后再试"
+                    }
+                    self.viewModel.fail(message)
                     self.renderVoiceStatus(
-                        text: "回响连接失败，请稍后重试",
+                        text: message,
                         isVisible: true,
                         accessibilityIdentifier: "echoBackendAnswerFailed"
                     )
@@ -14468,7 +14767,8 @@ final class EchoViewController: UIViewController {
         question: String, sealed: LiveSealedQuestion? = nil,
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
-        accountLease: AccountLease
+        accountLease: AccountLease,
+        retry: (id: String, replaces: String?, statusOnly: Bool)? = nil
     ) {
         let context = DigitalHumanContextStore.shared.current
         pendingMemoryGapHandoff = nil
@@ -14480,7 +14780,8 @@ final class EchoViewController: UIViewController {
 
         if let sealed {
             guard case .ownerPrivate = routeDecision.route, context.isSelfAssistant,
-                  DialogEngineManager.shared.claimSealedQuestion(sealed, playback: false) else { return }
+                  (retry == nil ? DialogEngineManager.shared.claimSealedQuestion(sealed, playback: false)
+                                : DialogEngineManager.shared.isCurrentSealedQuestion(sealed)) else { return }
         }
         switch routeDecision.route {
         case .ownerPrivate, .familyFormalRead:
@@ -14493,9 +14794,12 @@ final class EchoViewController: UIViewController {
                 isVisible: true,
                 accessibilityIdentifier: "echoLiveBackendAnswerLoading"
             )
-            let recentTurns = sealed == nil ? recentEchoConversation.startUserTurn(question) : []
-            let productSessionID = sealed?.operation.uuidString ?? recentEchoConversation.productSessionID
-            let clientTurnID = sealed?.requestID.uuidString ?? UUID().uuidString
+            let recentTurns = sealed == nil && retry == nil ? recentEchoConversation.startUserTurn(question) : []
+            let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
+            let productSessionID = liveProductSessionID ?? recentEchoConversation.productSessionID
+            let clientTurnID = retry?.id ?? sealed?.requestID.uuidString ?? UUID().uuidString
+            let previous = personal ? recentEchoConversation.beginLiveTurn(clientTurnID, replacing: retry == nil) : nil
+            let replaces = retry?.replaces ?? previous
             let liveOwner = sealed.map { question in
                 DreamJourneyBackendClient.LiveOwnerAnswerScope(lease: accountLease) { [weak self] in
                     guard let self, self.scopedActiveLiveAudioRoute == .volcengineLocalTTS,
@@ -14518,10 +14822,18 @@ final class EchoViewController: UIViewController {
                 recentTurns: recentTurns,
                 productSessionID: productSessionID,
                 clientTurnID: clientTurnID,
-                liveOwner: liveOwner
+                liveOwner: liveOwner,
+                deliveryChannel: personal ? "live" : nil,
+                replacesTurnID: replaces,
+                retry: retry?.statusOnly == false,
+                statusOnly: retry?.statusOnly == true,
+                ownerLease: personal ? accountLease : nil
             ) { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self,
+                          self.digitalHumanConversation.currentTurnID == turnID,
+                          !personal || self.recentEchoConversation.pendingLiveTurn == clientTurnID,
+                          !personal || self.liveProductSessionID == productSessionID,
                           self.validateEchoAccountLease(
                             at: .ui,
                             expected: accountLease,
@@ -14536,6 +14848,7 @@ final class EchoViewController: UIViewController {
                           ) == expectedIdentity else {
                         return
                     }
+                    self.recentEchoConversation.endLiveTurn(clientTurnID)
                     if let sealed {
                         guard DialogEngineManager.shared.isCurrentSealedQuestion(sealed),
                               self.scopedActiveLiveAudioRoute == .volcengineLocalTTS else { return }
@@ -14556,13 +14869,21 @@ final class EchoViewController: UIViewController {
                             memoryGapHandoff: memoryGapHandoff,
                             context: context
                         )
+                        let delivery = personal ? EchoLiveTurnDelivery(lease: accountLease,
+                            session: productSessionID, turn: clientTurnID, answer: answer.answerId,
+                            text: replyText, sealed: sealed) : nil
+                        guard answer.shouldPlay else {
+                            delivery?.finish(completed: false)
+                            self.failLiveEchoAnswer(message: "已找回上次回答，未重复播放", lifecycleToken: lifecycleToken)
+                            return
+                        }
                         self.deliverLiveEchoAnswer(
                             replyText,
                             traceID: answer.contextTraceId,
                             turnID: turnID,
                             lifecycleToken: lifecycleToken,
                             accountLease: accountLease,
-                            source: "backendEchoAnswer", sealed: sealed
+                            source: "backendEchoAnswer", sealed: sealed, delivery: delivery
                         )
                         PrivacySafeDiagnostics.log(
                             subsystem: "Echo",
@@ -14579,6 +14900,27 @@ final class EchoViewController: UIViewController {
                             correlations: ["turn": turnID]
                         )
                     case .failure(let error):
+                        if personal, let failure = error as? DreamJourneyBackendClient.EchoTurnFailure,
+                           failure != .rejected {
+                            self.retryLiveButton.setTitle(failure == .unknown ? "查询结果" : "重试这句", for: .normal)
+                            self.retryLiveTurn = { [weak self] in
+                                guard let self, self.liveProductSessionID == productSessionID,
+                                      self.digitalHumanConversation.currentTurnID == turnID,
+                                      self.isUserControlledLiveSessionOpen, !self.isLiveVoiceTransportSuspended,
+                                      self.viewModel.turnPhase == .listening, !self.recoveryUserUtteranceActive,
+                                      self.activeVoiceInteractionToken(reason: "retryLiveAnswer") == lifecycleToken,
+                                      sealed.map({ DialogEngineManager.shared.isCurrentSealedQuestion($0) }) ?? true,
+                                      self.viewModel.finishUserVoice(text: question, accountLease: accountLease,
+                                          resourceOwnerId: accountLease.subjectId,
+                                          roleContextKey: self.currentDigitalHumanRuntimeContextKey(),
+                                          replayingQuestion: true, allowsDelayedReply: false) else { return }
+                                self.cancelLiveUserInactivityTimeout()
+                                self.liveLimitAwaitingReply = true
+                                self.requestLiveEchoAnswer(question: question, sealed: sealed, turnID: turnID,
+                                    lifecycleToken: lifecycleToken, accountLease: accountLease,
+                                    retry: (clientTurnID, replaces, failure == .unknown))
+                            }
+                        }
                         if sealed != nil {
                             let category: String
                             switch error as? DreamJourneyBackendClient.ClientError {
@@ -14674,8 +15016,13 @@ final class EchoViewController: UIViewController {
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
         accountLease: AccountLease,
-        source: String, sealed: LiveSealedQuestion? = nil
+        source: String, sealed: LiveSealedQuestion? = nil, delivery: EchoLiveTurnDelivery? = nil
     ) {
+        defer {
+            if let delivery, pendingLivePlaybackReceipt?.delivery !== delivery {
+                delivery.finish(completed: false)
+            }
+        }
         let replyText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !replyText.isEmpty,
               validateEchoAccountLease(
@@ -14709,20 +15056,19 @@ final class EchoViewController: UIViewController {
                 )
                 return
             }
-            captureLiveAssistantTurn(replyText)
-            guard viewModel.receiveAIReply(replyText) else {
+            guard viewModel.receiveAIReply(replyText, deferTranscript: delivery != nil) else {
                 failLiveEchoAnswer(
                     message: "本轮回响状态已变化，请重新提问",
                     lifecycleToken: lifecycleToken
                 )
                 return
             }
-            recentEchoConversation.appendAssistantTurn(replyText)
+            if delivery == nil { recentEchoConversation.appendAssistantTurn(replyText) }
             beginLivePlaybackReceipt(
                 route: .tencentDigitalHuman,
                 turnID: turnID,
                 lifecycleToken: lifecycleToken,
-                answerCharacterCount: replyText.count
+                answerCharacterCount: replyText.count, delivery: delivery
             )
             sendEchoReplyToDigitalHumanRuntimeIfReady(replyText, source: source)
             return
@@ -14736,7 +15082,7 @@ final class EchoViewController: UIViewController {
             return
         }
 
-        pendingAIText = sealed == nil ? replyText : nil
+        pendingAIText = sealed == nil && delivery == nil ? replyText : nil
         guard DialogEngineManager.shared.submitLiveAnswerText(
             replyText, question: sealed,
             traceID: traceID,
@@ -14753,9 +15099,9 @@ final class EchoViewController: UIViewController {
             route: .volcengineLocalTTS,
             turnID: turnID,
             lifecycleToken: lifecycleToken,
-            answerCharacterCount: replyText.count
+            answerCharacterCount: replyText.count, delivery: delivery
         )
-        if sealed == nil { recentEchoConversation.appendAssistantTurn(replyText) }
+        if delivery == nil { recentEchoConversation.appendAssistantTurn(replyText) }
         renderVoiceStatus(
             text: "正在回响",
             isVisible: true,
@@ -14782,6 +15128,19 @@ final class EchoViewController: UIViewController {
         }
         cancelLivePlaybackReceipt(reason: "liveEchoAnswerFailed")
         pendingAIText = nil
+        liveLimitAwaitingReply = false
+        if isUserControlledLiveSessionOpen, DialogEngineManager.shared.isDialogActive,
+           let lease = echoAccountLease, DialogEngineManager.shared.resumeRecorderOutcome().isSuccess,
+           viewModel.resumeVoiceInteractionAfterReplyInterruption(accountLease: lease) {
+            armLiveUserInactivityTimeout(reason: "liveAnswerRetry")
+            renderVoiceStatus(text: retryLiveTurn == nil ? message : "回答未完成，可以继续说",
+                              isVisible: true, accessibilityIdentifier: "echoLiveBackendAnswerFailed")
+            return
+        }
+        retryLiveTurn = nil
+        if isUserControlledLiveSessionOpen && !DialogEngineManager.shared.isDialogActive {
+            isLiveVoiceTransportSuspended = true
+        }
         viewModel.fail(message)
         renderVoiceStatus(
             text: message,
@@ -15096,7 +15455,7 @@ final class EchoViewController: UIViewController {
         question: String,
         context: DigitalHumanContext
     ) -> EchoMemoryGapHandoff? {
-        guard answer.signalsMemoryGap else { return nil }
+        guard context.isSelfAssistant ? answer.signalsOwnerMemoryGap : answer.signalsMemoryGap else { return nil }
         let destination: EchoMemoryGapHandoff.Destination = context.isSelfAssistant
             ? .ownerInterview
             : .familyContribution
@@ -15115,7 +15474,7 @@ final class EchoViewController: UIViewController {
         guard let memoryGapHandoff else { return answer.text }
         switch memoryGapHandoff.destination {
         case .ownerInterview:
-            return "这段记忆我还不了解。那我们来聊一聊吧，你最先想到的是什么？"
+            return answer.text
         case .familyContribution:
             return "我还没有从\(context.resolvedDisplayName)已确认的记忆中找到这个答案。"
                 + "如果你愿意，可以分享一段相关的故事，交给档案所有者确认。"
@@ -15287,6 +15646,7 @@ final class EchoViewController: UIViewController {
         accountLease: AccountLease,
         productSessionID: String? = nil
     ) {
+        let productSessionID = productSessionID ?? recentEchoConversation.productSessionID
         guard DigitalHumanContextStore.shared.current.isSelfAssistant else {
             closeCanonicalTranscriptIngress()
             liveMemoryCaptureCoordinator = nil
@@ -15390,8 +15750,9 @@ final class EchoViewController: UIViewController {
         }
         coordinator.onStateChange = { [weak self, weak coordinator] state in
             DispatchQueue.main.async {
-                guard let self, let coordinator,
-                      self.currentLiveMemoryCapturePresentationCoordinatorID == coordinatorID else {
+                guard let self, let coordinator else { return }
+                guard self.currentLiveMemoryCapturePresentationCoordinatorID == coordinatorID else {
+                    self.releaseLiveMemoryCaptureCoordinatorIfSafe(coordinator, coordinatorID: coordinatorID)
                     return
                 }
                 self.currentLiveMemoryCapturePresentationState = state
@@ -15474,15 +15835,17 @@ final class EchoViewController: UIViewController {
         _ coordinator: EchoLiveMemoryCaptureCoordinator,
         coordinatorID: UUID
     ) {
-        guard coordinator.canReleaseCaptureOwnership,
-              retainedLiveMemoryCaptureCoordinators[coordinatorID] === coordinator else {
-            return
-        }
+        guard retainedLiveMemoryCaptureCoordinators[coordinatorID] === coordinator else { return }
+        if liveMemoryCaptureCoordinator === coordinator && coordinator.recoveryInputClosed
+            && isUserControlledLiveSessionOpen { stopVoiceCapture() }
+        guard coordinator.canReleaseCaptureOwnership || coordinator.canDetachAfterLocalClose else { return }
         if liveMemoryCaptureCoordinator === coordinator {
             closeCanonicalTranscriptIngress()
             liveMemoryCaptureCoordinator = nil
             updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
+            openMessagesAfterLocalClose()
         }
+        guard coordinator.canReleaseCaptureOwnership else { return }
         coordinator.releaseCaptureOwnership()
         retainedLiveMemoryCaptureCoordinators[coordinatorID] = nil
     }
@@ -15723,6 +16086,8 @@ final class EchoViewController: UIViewController {
 
     private func finishTypedEchoConversation() {
         guard isTypedEchoConversationOpen else { return }
+        typedRetry = nil
+        ConversationMemoryManager.shared.endSession()
         pendingMemoryGapHandoff = nil
         finishLiveMemoryCaptureIfNeeded()
         recentEchoConversation.reset()
@@ -16463,6 +16828,7 @@ final class EchoViewController: UIViewController {
     }
 
     private func startVoiceCapture() {
+        guard readyForEchoInput(voicePreflight: true) else { return }
         guard let accountLease = echoAccountLease,
               validateEchoAccountLease(
                 at: .request,
@@ -16550,8 +16916,12 @@ final class EchoViewController: UIViewController {
                     }
                 }
                 DialogEngineManager.shared.delegate = self
-                if !self.isUserControlledLiveSessionOpen {
+                if !self.isUserControlledLiveSessionOpen && !self.isTypedEchoConversationOpen {
                     self.recentEchoConversation.reset()
+                }
+                if self.liveProductSessionID == nil && DigitalHumanContextStore.shared.current.isSelfAssistant,
+                   let capture = self.liveMemoryCaptureCoordinator, capture.acceptsTurns {
+                    self.liveProductSessionID = capture.trackedProductSessionID
                 }
                 self.isUserControlledLiveSessionOpen = true
                 self.isLiveVoiceTransportSuspended = false
@@ -16644,8 +17014,11 @@ final class EchoViewController: UIViewController {
                 renderVoiceStatus(text: "腾讯数智人正在回响", isVisible: true)
             }
         case .completed(let requestID):
-            guard completeLivePlaybackReceipt(route: .tencentDigitalHuman) else {
-                return
+            guard digitalHumanConversation.activeRequestID == requestID else { return }
+            if var receipt = pendingLivePlaybackReceipt {
+                guard receipt.state.acknowledgeTencentCompletion() else { return }
+                pendingLivePlaybackReceipt = receipt
+                guard completeLivePlaybackReceipt(route: .tencentDigitalHuman) else { return }
             }
             completeTencentDigitalHumanReplyIfNeeded(requestID: requestID)
         case .ready:
@@ -17630,6 +18003,7 @@ final class EchoViewController: UIViewController {
                     let requestedProductSessionID = self.liveProductSessionID
                     let resolvedProductSessionID = runtimeConfig.productSessionID
                         ?? requestedProductSessionID
+                        ?? self.recentEchoConversation.productSessionID
                     if let requestedProductSessionID,
                        let runtimeProductSessionID = runtimeConfig.productSessionID,
                        requestedProductSessionID != runtimeProductSessionID {
@@ -17637,8 +18011,11 @@ final class EchoViewController: UIViewController {
                         // provider runtime that was issued for another product
                         // session. Keep the local journal for an explicit
                         // recovery rather than mixing two conversations.
-                        self.handleBlockedRealtimeVoice(reason: "productSessionMismatch")
+                        self.handleBlockedRealtimeVoice(reason: "productSessionMismatch", launchAttempt: launchAttempt)
                         return
+                    }
+                    if requestedProductSessionID == nil && context.isSelfAssistant {
+                        self.recentEchoConversation.reset(productSessionID: resolvedProductSessionID)
                     }
                     self.liveProductSessionID = resolvedProductSessionID
                     self.backendRuntimeTokenApplied = true
@@ -17656,6 +18033,9 @@ final class EchoViewController: UIViewController {
                         return
                     }
                     launchAttempt.note(.audioActivation)
+                    if let prior = self.liveMemoryCaptureCoordinator, prior.restoredLocalClose {
+                        self.detachRestoredCapture(prior)
+                    }
                     guard launchAttempt.isActive else {
                         self.handleBlockedRealtimeVoice(
                             reason: "voiceLaunchTimeout", launchAttempt: launchAttempt
@@ -17976,6 +18356,7 @@ final class EchoViewController: UIViewController {
             isStoppingVoiceCaptureManually = false
             flushPendingAIReplyIfNeeded()
             finishLiveMemoryCaptureIfNeeded()
+            ConversationMemoryManager.shared.endSession()
             if !hasTencentDigitalHumanProviderSpeechInFlight {
                 resetDigitalHumanReplyDispatchState()
             }
@@ -18271,6 +18652,11 @@ extension EchoViewController: DialogEngineDelegate {
               validateEchoAccountLease(at: .ui, reason: "unverifiedLiveQuestion"),
               !viewModel.isNeutralSafetyMode else { return }
         recoveryUserUtteranceActive = false
+        if recentEchoConversation.pendingLiveTurn != nil {
+            renderVoiceStatus(text: "正在从正式记忆中组织回答", isVisible: true,
+                              accessibilityIdentifier: "echoLiveBackendAnswerLoading")
+            return
+        }
         liveLimitAwaitingReply = false
         armLiveUserInactivityTimeout(reason: "unverifiedLiveQuestion")
         renderVoiceStatus(text: "刚才这句没核对清楚，请再说一次", isVisible: true,
@@ -18305,6 +18691,15 @@ extension EchoViewController: DialogEngineDelegate {
             DialogEngineManager.shared.observeLiveContextASR(text, isFinal: isFinal)
             guard isFinal else { return }
             self.cancelLiveUserInactivityTimeout()
+            self.retryLiveTurn = nil
+            if self.interruptedTurnAwaitingCapture != nil {
+                // A new verified utterance is itself proof of live capture. The
+                // previous playback's delayed recovery must not reset this turn.
+                self.interruptedTurnAwaitingCapture = nil
+                guard self.viewModel.resumeVoiceInteractionAfterReplyInterruption(accountLease: accountLease) else { return }
+            } else if self.recentEchoConversation.pendingLiveTurn != nil && self.viewModel.turnPhase == .thinking {
+                guard self.viewModel.resumeVoiceInteractionAfterReplyInterruption(accountLease: accountLease) else { return }
+            }
             let acceptedUserTurn = self.viewModel.finishUserVoice(
                 text: text,
                 accountLease: accountLease,
@@ -18396,17 +18791,17 @@ extension EchoViewController: DialogEngineDelegate {
                   self.activeVoiceInteractionToken(reason: "ttsStarted") != nil,
                   !self.viewModel.isNeutralSafetyMode,
                   !self.viewModel.isWaitingForDelayedReply else { return }
+            let delivery = self.pendingLivePlaybackReceipt?.delivery
+            if DialogEngineManager.shared.isRetrievalFirstLive && delivery == nil { return }
+            guard delivery == nil || delivery?.text == text else { return }
             self.liveSessionLimit.progress(now: ProcessInfo.processInfo.systemUptime)
             self.cancelLiveUserInactivityTimeout()
             self.pendingAIText = nil
             self.cancelDigitalHumanReplyPrewarm()
-            // Keep assistant context for the Live organizer even when the
-            // legacy presentation state has already advanced. Assistant turns
-            // remain context-only and can never become Owner evidence.
-            if DialogEngineManager.shared.answerAuthority != .provider && !DialogEngineManager.shared.isRetrievalFirstLive {
+            if delivery == nil && DialogEngineManager.shared.answerAuthority != .provider && !DialogEngineManager.shared.isRetrievalFirstLive {
                 self.captureLiveAssistantTurn(text)
             }
-            guard self.viewModel.receiveAIReply(text) else {
+            guard self.viewModel.receiveAIReply(text, deferTranscript: delivery != nil) else {
                 PrivacySafeDiagnostics.log(
                     subsystem: "Echo",
                     event: "aiReplyRejectedBeforeRuntimePlayback",
@@ -18835,7 +19230,6 @@ extension EchoViewController: DialogEngineDelegate {
             }
             if self.isStoppingVoiceCaptureForAppLifecycle {
                 self.isStoppingVoiceCaptureForAppLifecycle = false
-                ConversationMemoryManager.shared.endSession()
                 self.preserveTencentProviderSessionAfterLocalDialogStop(reason: "dialogEndedAfterAppLifecycle")
                 self.resetDigitalHumanReplyDispatchState()
                 self.resetToLifecyclePausedIdle()
@@ -18843,6 +19237,7 @@ extension EchoViewController: DialogEngineDelegate {
             }
             if self.isStoppingVoiceCaptureManually {
                 self.isStoppingVoiceCaptureManually = false
+                self.openMessagesAfterLocalClose()
                 self.flushPendingAIReplyIfNeeded()
                 self.finishLiveMemoryCaptureIfNeeded()
                 ConversationMemoryManager.shared.endSession()
@@ -18854,7 +19249,7 @@ extension EchoViewController: DialogEngineDelegate {
                 return
             }
             self.flushPendingAIReplyIfNeeded()
-            ConversationMemoryManager.shared.endSession()
+            if !self.isUserControlledLiveSessionOpen { ConversationMemoryManager.shared.endSession() }
             self.stopDigitalHumanAudioLevelMetering()
             if self.hasTencentDigitalHumanProviderSpeechInFlight {
                 self.preserveTencentProviderSessionAfterLocalDialogStop(reason: "dialogEnded")
@@ -19017,6 +19412,12 @@ extension EchoViewController {
     ) -> Bool {
         liveMemoryCaptureCoordinator === coordinator
             && retainedLiveMemoryCaptureCoordinators[coordinator.id] === coordinator
+    }
+
+    func submitEchoDraftForTesting(_ text: String) -> (draft: String?, status: String?) {
+        composer.field.text = text
+        beginEchoTextQuestion(text)
+        return (composer.field.text, voiceStatusLabel.accessibilityIdentifier)
     }
 
     func enableOwnerTruthTextEntryForTesting() {

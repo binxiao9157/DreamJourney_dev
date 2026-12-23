@@ -227,6 +227,110 @@ final class OwnerTruthContractsTests: XCTestCase {
 
 
     @MainActor
+    func testPhaseTwoOwnerTurnChecksStatusWithoutReplayingAndSendsOnlyReceipt() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let gate = FeatureGateService.makeQATestService(accountGeneration: { auth.sessionId },
+            policy: { _, _ in FeatureGatePolicySnapshot(accessMode: .useCachedPolicy, policyVersion: "live",
+                policyRevision: 1, emergencyRevision: 0, expiresAt: Date().addingTimeInterval(300),
+                featureEnabled: true, releaseVisible: true, reason: "enabled") }, now: Date.init)
+        XCTAssertTrue(gate.captureServerPolicyManagedRoute(.echoTextInput, risk: .ownerTextCore).allowed)
+        let client = DreamJourneyBackendClient.makeQATestClient(
+            baseURL: URL(string: "https://owner-truth.qa.invalid")!, session: try makeOwnerTruthHTTPTestSession(),
+            authenticatedSession: { auth }, currentUserID: { lease.subjectId }, privateAccessAllowed: { true },
+            featureDecision: { gate.requestServerPolicyManagedDecision(for: $0) },
+            freshFeatureDecision: { gate.freshServerPolicyManagedRequestDecision(for: $0) },
+            featureDecisionRevalidator: { gate.revalidateServerPolicyManagedRequest($0) },
+            accountLeaseRuntime: runtime)
+        OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
+            switch request.url?.path {
+            case "/echo/answers":
+                loader.respond(statusCode: 202, body: Data(#"{"status":"processing"}"#.utf8))
+            case "/echo/answers/status":
+                loader.respond(statusCode: 200, body: Data(#"{"status":"answered","shouldPlay":true,"answer":{"schemaVersion":"echo-answer-v1","answerId":"r","text":"回答","provider":"local"}}"#.utf8))
+            case "/echo/answers/delivery":
+                loader.respond(statusCode: 200, body: Data(#"{"state":"notStarted","conversationContext":{"source":"server"}}"#.utf8))
+            default: XCTFail("Unexpected request")
+            }
+        }
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        var result: Result<EchoAnswer, Error>?
+        client.requestEchoAnswer(userId: lease.subjectId, query: "补充", personaScope: "personal",
+            digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
+            productSessionID: "scene", clientTurnID: "two", deliveryChannel: "live", replacesTurnID: "one",
+            ownerLease: lease) { result = $0 }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
+        let answer = try XCTUnwrap(result).get()
+        XCTAssertFalse(answer.shouldPlay)
+        var delivered = false
+        client.reportEchoDelivery(lease: lease, session: "scene", turn: "two", answer: answer.answerId,
+                                  attempt: UUID(), state: "notStarted") { delivered = $0 }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { delivered })
+        let bodies = try OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies.map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap($0)) as? [String: Any])
+        }
+        XCTAssertEqual(bodies.count, 3)
+        XCTAssertEqual(bodies.first?["replacesTurnId"] as? String, "one")
+        for body in bodies.dropFirst() {
+            XCTAssertNil(body["query"]); XCTAssertNil(body["text"])
+            XCTAssertEqual(body["clientTurnId"] as? String, "two")
+            XCTAssertEqual(body["productSessionId"] as? String, "scene")
+        }
+        result = nil
+        client.requestEchoAnswer(userId: lease.subjectId, query: "补充", personaScope: "personal",
+            digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
+            productSessionID: "scene", clientTurnID: "two", deliveryChannel: "live", statusOnly: true,
+            ownerLease: lease) { result = $0 }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
+        XCTAssertFalse(try XCTUnwrap(result).get().shouldPlay)
+        XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.map { $0.url?.path },
+                       ["/echo/answers", "/echo/answers/status", "/echo/answers/delivery", "/echo/answers/status"])
+    }
+
+    func testPhaseTwoOwnerHandoffUsesExplicitDecisionBeforePhrases() throws {
+        var data: [String: Any] = ["schemaVersion": EchoAnswer.schemaVersion, "answerId": "answer",
+            "provider": "deepseek", "text": "我还没有从你已确认的记忆中找到这个答案。"]
+        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsOwnerMemoryGap)
+        for outcome in ["grounded", "notApplicable", "fallback", "gap"] {
+            data["memoryGrounding"] = ["schemaVersion": EchoMemoryGrounding.schemaVersion,
+                "outcome": outcome, "handoff": outcome == "gap" ? "ownerInterview" : "none"]
+            XCTAssertEqual(try XCTUnwrap(EchoAnswer(json: data)).signalsOwnerMemoryGap, outcome == "gap")
+        }
+    }
+
+    func testPhaseTwoSupplementAndPlaybackRequireCurrentSessionAndStart() {
+        var conversation = EchoRecentConversationBuffer()
+        let scene = conversation.productSessionID
+        _ = conversation.startUserTurn("文字")
+        XCTAssertNil(conversation.beginLiveTurn("a"))
+        XCTAssertEqual(conversation.beginLiveTurn("b"), "a")
+        XCTAssertNil(conversation.beginLiveTurn("b"))
+        conversation.endLiveTurn("a")
+        XCTAssertEqual(conversation.pendingLiveTurn, "b")
+        XCTAssertEqual(conversation.productSessionID, scene)
+        conversation.reset()
+        XCTAssertNotEqual(conversation.productSessionID, scene)
+        XCTAssertNil(conversation.pendingLiveTurn)
+        var receipt = EchoLivePlaybackReceiptState(route: .volcengineLocalTTS)
+        XCTAssertTrue(receipt.apply(.providerAccepted(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertTrue(receipt.apply(.synthesisEnded(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertFalse(receipt.apply(.audioFinished(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertTrue(receipt.apply(.audioStarted(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertTrue(receipt.apply(.interrupted(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertFalse(receipt.apply(.audioFinished(replyID: "a"), callbackRoute: .volcengineLocalTTS))
+        XCTAssertFalse(receipt.canComplete(for: .volcengineLocalTTS))
+        XCTAssertFalse(receipt.acknowledgeTencentCompletion())
+        var tencent = EchoLivePlaybackReceiptState(route: .tencentDigitalHuman)
+        XCTAssertFalse(tencent.acknowledgeTencentCompletion())
+        XCTAssertTrue(tencent.acknowledgeStart(for: .tencentDigitalHuman))
+        XCTAssertFalse(tencent.canComplete(for: .tencentDigitalHuman))
+        XCTAssertTrue(tencent.acknowledgeTencentCompletion())
+        XCTAssertFalse(tencent.acknowledgeTencentCompletion())
+        XCTAssertTrue(tencent.canComplete(for: .tencentDigitalHuman))
+    }
+
+    @MainActor
     func testLiveOwnerAnswerSurvivesExpiredRouteWithoutChangingTextRoute() throws {
         installLiveReviewTestPolicy()
         let (runtime, lease) = try makeActiveRuntime()
@@ -1135,7 +1239,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertFalse(gate.claim(first, playback: true))
         XCTAssertNil(try put(.asrEnded, [:]))
         try start("q2")
-        XCTAssertNil(gate.current)
+        XCTAssertEqual(gate.current, first)
         try text("谁写的",true)
         try text("谁写的？",false)
         let second = try XCTUnwrap(put(.asrEnded, [:]))
@@ -1143,16 +1247,18 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNotEqual(first.requestID,second.requestID)
         XCTAssertTrue(gate.claim(second, playback: false))
         try start("q3")
-        XCTAssertFalse(gate.claim(second, playback: true))
+        XCTAssertEqual(gate.current, second)
         try text("第三问",true)
         try text("迟到旧问",false)
         XCTAssertNil(try put(.asrEnded, [:]))
+        XCTAssertTrue(gate.claim(second, playback: true))
         try start("q4")
         try text("只有终识",false)
         XCTAssertNil(try put(.asrEnded, [:]))
         try start("q5")
         try text("明确标识",false,"q5")
         XCTAssertEqual(try put(.asrEnded, [:])?.text,"明确标识")
+        XCTAssertFalse(gate.claim(second, playback: true))
         try start("q6")
         try text("正文",true)
         try text("正文",false)
@@ -1728,6 +1834,46 @@ final class OwnerTruthContractsTests: XCTestCase {
             "rangePageTruncated": false, "snapshotRevision": 1,
             "publication": ["snapshotRevision": 1, "state": state, "themeCount": state == "published" ? 1 : 0]
         ], expectedSessionID: session, expectedGeneration: 1)
+    }
+
+    @MainActor
+    func testPhaseTwoOversizeDraftStaysOutsideCapture() {
+        let limit = String(repeating: "记", count: 1998) + "e\u{301}"
+        XCTAssertEqual(EchoRecentConversationBuffer.excessCharacters(in: limit), 0)
+        let controller = EchoViewController()
+        let raw = " " + limit + "忆 "
+        let invalid = controller.submitEchoDraftForTesting(raw)
+        XCTAssertEqual(invalid.draft, raw)
+        XCTAssertEqual(invalid.status, "echoTextQuestionTooLong")
+        XCTAssertEqual(controller.submitEchoDraftForTesting(" \n ").status, "echoTextQuestionEmpty")
+    }
+
+    @MainActor
+    func testPhaseTwoLocalCloseAllowsNewSceneBeforeRemoteDelivery() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let controller = EchoViewController()
+        func begin(_ session: String) -> EchoLiveMemoryCaptureCoordinator {
+            let capture = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: InterviewNaturalInputClientSpy(),
+                accountLeaseRuntime: runtime, productSessionID: session, liveTurnOutboxStore: store,
+                naturalInputPolicyAvailable: { false }, candidateReviewPolicyAvailable: { false })
+            controller.installLiveMemoryCaptureForTesting(accountLease: lease, coordinator: capture)
+            return capture
+        }
+        let a = begin("local-a")
+        a.appendOwnerTurn("第一场")
+        controller.finishLiveMemoryCaptureForTesting()
+        XCTAssertFalse(a.acceptsTurns)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { !controller.hasActiveLiveMemoryCaptureForTesting(a) })
+        XCTAssertEqual(try store.load(for: lease, productSessionID: "local-a")?.ownerTurnCount, 1)
+        let b = begin("local-b")
+        b.appendOwnerTurn("第二场首句")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) {
+            (try? store.load(for: lease, productSessionID: "local-b")?.ownerTurnCount) == 1
+        })
+        XCTAssertTrue(controller.hasActiveLiveMemoryCaptureForTesting(b))
     }
 
     @MainActor
@@ -21679,6 +21825,28 @@ final class OwnerTruthContractsTests: XCTestCase {
             "members": [atom: ["candidateId": candidate, "sourceId": source, "proposalHash": String(repeating: "c", count: 64)]],
             "memberDetails": [atom: ["candidateId": candidate, "statement": "每周六在窗边写手账。", "kind": "experience"]]]
         let base = try OwnerTruthLiveTheme(object: object, lease: lease)
+        var changed = object
+        changed["memberDetails"] = [atom: ["candidateId": candidate, "statement": "每周六在窗边写手账。",
+            "evidenceText": "我周日写手账。", "requiresIndividualReview": true] as [String: Any]]
+        var risk = try OwnerTruthLiveTheme(object: changed, lease: lease)
+        XCTAssertTrue(risk.members[0].requiresIndividualReview)
+        XCTAssertNil(risk.payload(commandID: "check", edits: [:])["reviewedAtoms"])
+        risk.reviewedAtoms[atom] = risk.members[0].proposalHash
+        let receipt = risk.payload(commandID: "check", edits: [:])
+        XCTAssertEqual(receipt["reviewedAtoms"] as? [String: String], risk.reviewedAtoms)
+        XCTAssertNil(receipt["evidenceText"])
+        XCTAssertNil(risk.payload(commandID: "reject", edits: [:], rejecting: true)["reviewedAtoms"])
+        risk.reviewedAtoms.removeAll()
+        let review = OwnerTruthLiveThemeDetailViewController(theme: risk, lease: lease, client: CandidateReviewClientSpy(),
+            runtime: runtime, pending: OwnerTruthCandidateReviewTransientPendingResultStore())
+        review.loadViewIfNeeded()
+        let check = try XCTUnwrap(button(in: review.view, identifier: "live-evidence-review-\(atom)"))
+        XCTAssertTrue(allLabelText(in: review.view).contains("原话：我周日写手账。"))
+        check.sendActions(for: .touchUpInside)
+        XCTAssertTrue(check.isSelected)
+        NotificationCenter.default.post(name: .djRecoveryAuthorityEpochDidChange, object: nil)
+        XCTAssertFalse(check.isEnabled)
+        XCTAssertTrue(check.superview?.isHidden == true)
         for timestamp in ["2026-10-08T07:32:00Z", "2026-10-08T07:32:00.000Z", "invalid"] {
             var datedObject = object; datedObject["sourceCreatedAt"] = timestamp
             let dated = try OwnerTruthLiveTheme(object: datedObject, lease: lease)
@@ -21706,6 +21874,21 @@ final class OwnerTruthContractsTests: XCTestCase {
         }
         let attachment = XCTAttachment(image: image)
         attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+    }
+
+    @MainActor
+    func testPhaseTwoCandidateShowsEvidenceOnlyWhileAuthorized() throws {
+        var item = try v5CandidateDetailItem()
+        item.evidenceText = "我在 2017 年毕业。"
+        item.requiresIndividualReview = true
+        let controller = OwnerTruthCandidateDetailViewController(item: item)
+        controller.loadViewIfNeeded()
+        XCTAssertTrue(allLabelText(in: controller.view).contains("原话：我在 2017 年毕业。"))
+        let scroll = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UIScrollView }.first)
+        XCTAssertFalse(scroll.isHidden)
+        NotificationCenter.default.post(name: .djUserDidLogout, object: nil)
+        XCTAssertTrue(scroll.isHidden)
+        XCTAssertFalse(controller.beginReviewSubmission())
     }
 
     @MainActor
@@ -53463,6 +53646,13 @@ extension OwnerTruthContractsTests {
     }
 
     @MainActor
+    func testPhaseTwoRenewalDeniedOnlyChecksTheOldScene() throws {
+        for code in ["activityLeaseExpired", "closedGenerationCannotRenew"] {
+            try verifyDeferredHeartbeatAfterFinish(outcome: .denied(code), expectImmediateClose: false)
+        }
+    }
+
+    @MainActor
     func testRecoveryHeartbeatFailureAfterFinishKeepsOriginalFallbackInterval() throws {
         try verifyDeferredHeartbeatAfterFinish(
             outcome: .failure(NSError(domain: "OwnerTruthContractsTests", code: -1001)),
@@ -53476,6 +53666,7 @@ extension OwnerTruthContractsTests {
     }
 
     private enum DeferredHeartbeatOutcome {
+        case denied(String)
         case completeSuccess
         case incompleteSuccess
         case failure(Error)
@@ -53581,6 +53772,19 @@ extension OwnerTruthContractsTests {
         XCTAssertEqual(deferredHeartbeat.action, "heartbeat")
         XCTAssertNil(deferredHeartbeat.finalSequence)
 
+        if case .denied(let code) = outcome {
+            let priorCount = client.recoveryControls.count
+            deferredHeartbeat.complete(.failure(DreamJourneyBackendClient.ClientError.backendError(
+                statusCode: 409, context: .init(code: code, detail: code))))
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                coordinator.recoveryInputClosed && client.recoveryControls.count > priorCount
+            })
+            XCTAssertFalse(coordinator.acceptsTurns)
+            XCTAssertEqual(client.recoveryControls.dropFirst(priorCount).map { $0.0 }, ["status"])
+            XCTAssertTrue(client.endCommands.isEmpty)
+            return
+        }
+
         // Finish while the formal heartbeat is still in flight and confirm local persistence completes.
         coordinator.finish()
         XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
@@ -53599,6 +53803,7 @@ extension OwnerTruthContractsTests {
         // Release the held heartbeat and verify scheduling before and after close.
         recordingShortDelays = true
         switch outcome {
+        case .denied: XCTFail("A rejected lease cannot be renewed")
         case .completeSuccess:
             received = true
             version += 1

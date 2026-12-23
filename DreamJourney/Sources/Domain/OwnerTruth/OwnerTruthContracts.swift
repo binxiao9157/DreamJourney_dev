@@ -1570,6 +1570,8 @@ extension OwnerTruthCandidateChangeSetProposal {
 }
 
 struct OwnerTruthCandidateInboxItem: Codable, Equatable, Sendable, Identifiable {
+    let evidenceText: String?
+    let requiresIndividualReview: Bool?
     let id: OwnerTruthRecordID
     let vaultID: OwnerTruthVaultID
     let sourceID: OwnerTruthRecordID
@@ -1640,6 +1642,8 @@ struct OwnerTruthCandidateInboxItem: Codable, Equatable, Sendable, Identifiable 
         self.content = content
         self.contentHash = contentHash
         self.sourceReferences = sourceReferences
+        self.evidenceText = object["evidenceText"] as? String
+        self.requiresIndividualReview = object["requiresIndividualReview"] as? Bool
         self.reviewMode = reviewMode
         self.candidateVersion = candidateVersion
         if let proposalObject = object["proposedChangeSet"] as? [String: Any] {
@@ -19308,6 +19312,8 @@ struct OwnerTruthCandidateInboxItemViewState: Equatable, Sendable, Identifiable 
     let supportsBatchAcceptance: Bool
     let supportsRelatedGroupReview: Bool
     var createdAt: Date? = nil
+    var evidenceText: String? = nil
+    var requiresIndividualReview = false
 
     var reviewBinding: OwnerTruthCandidateReviewBinding? {
         guard let proposedChangeSet else { return nil }
@@ -20466,7 +20472,7 @@ final class OwnerTruthCandidateRelatedGroupReviewUseCase {
     static func supportsRelatedGroupReview(
         _ candidate: OwnerTruthCandidateInboxItemViewState
     ) -> Bool {
-        candidate.contentSchemaVersion == "owner-truth-v5"
+        !candidate.requiresIndividualReview && candidate.contentSchemaVersion == "owner-truth-v5"
             && candidate.sensitivity == .standard
             && candidate.proposedChangeSet != nil
     }
@@ -22548,10 +22554,13 @@ final class OwnerTruthCandidateReviewUseCase {
                 proposedChangeSet: candidate.proposedChangeSet,
                 supportsCorrection: true,
                 supportsBatchAcceptance: Self.supportsBatchAcceptance(candidate),
-                supportsRelatedGroupReview: candidate.contentSchemaVersion == "owner-truth-v5"
+                supportsRelatedGroupReview: candidate.requiresIndividualReview != true
+                    && candidate.contentSchemaVersion == "owner-truth-v5"
                     && candidate.sensitivity == .standard
                     && candidate.proposedChangeSet != nil,
-                createdAt: candidate.createdAt
+                createdAt: candidate.createdAt,
+                evidenceText: candidate.evidenceText,
+                requiresIndividualReview: candidate.requiresIndividualReview == true
             )
         }
     }
@@ -22735,7 +22744,7 @@ final class OwnerTruthCandidateReviewUseCase {
         // revision. V5 candidates therefore use the separate related-group
         // review flow when they must be confirmed atomically; the legacy
         // sequential batch action must not misrepresent that guarantee.
-        candidate.contentSchemaVersion != "owner-truth-v5"
+        candidate.requiresIndividualReview != true && candidate.contentSchemaVersion != "owner-truth-v5"
             && candidate.sensitivity == .standard
             && candidate.reviewMode == "batch"
     }
@@ -27183,12 +27192,15 @@ struct OwnerTruthLiveThemeBinding: Codable, Equatable, Sendable {
 }
 
 struct OwnerTruthLiveTheme: Equatable, Sendable {
+    var reviewedAtoms: [String: String] = [:]
     struct Member: Equatable, Sendable {
         let atomID: String
         let sourceID: OwnerTruthRecordID
         let candidateID: OwnerTruthRecordID
         let proposalHash: String
         let statement: String
+        let evidenceText: String?
+        let requiresIndividualReview: Bool
     }
     let binding: OwnerTruthLiveThemeBinding
     let sourceID: OwnerTruthRecordID
@@ -27227,7 +27239,9 @@ struct OwnerTruthLiveTheme: Equatable, Sendable {
                   let text = detail["statement"] as? String, !text.isEmpty else {
                 throw OwnerTruthRemoteContractError.invalidInbox("Theme fact binding mismatch")
             }
-            return Member(atomID: atom, sourceID: memberSource, candidateID: id, proposalHash: hash, statement: text)
+            return Member(atomID: atom, sourceID: memberSource, candidateID: id, proposalHash: hash,
+                          statement: text, evidenceText: detail["evidenceText"] as? String,
+                          requiresIndividualReview: detail["requiresIndividualReview"] as? Bool == true)
         }
         guard Set(members.map(\.candidateID)).count == members.count else {
             throw OwnerTruthRemoteContractError.invalidInbox("Repeated theme candidate")
@@ -27246,6 +27260,7 @@ struct OwnerTruthLiveTheme: Equatable, Sendable {
         var payload = binding.backendPayload
         payload["commandId"] = commandID; payload["action"] = rejecting ? "reject" : "accept"
         payload["primaryEdits"] = rejecting ? [:] : edits
+        if !rejecting && !reviewedAtoms.isEmpty { payload["reviewedAtoms"] = reviewedAtoms }
         if OwnerTruthLiveReviewCoverageGate.isEnabled {
             payload["reviewProtocol"] = OwnerTruthLiveOwnerReviewMaterial.activeReviewProtocol
             if let proposal { payload["reviewCoverageDigest"] = proposal.ownerReviewMaterial?.coverageDigest }
