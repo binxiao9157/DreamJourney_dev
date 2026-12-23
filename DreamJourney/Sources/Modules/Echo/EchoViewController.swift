@@ -1,4 +1,5 @@
 import AVFoundation
+import Network
 import CryptoKit
 import UIKit
 #if UI_QA_SIMULATOR && targetEnvironment(simulator)
@@ -1829,10 +1830,13 @@ final class EchoLiveMemoryCaptureCoordinator {
     private var recoveryOperationID: UUID?
     private var recoveryTimeout: DispatchWorkItem?
     private var recoveryTimer: DispatchWorkItem?
+    private var recoveryTimerID: UUID?
     private var recoveryObservedAt: Date?
     private var recoveryGracefulStopPersisted = false
     private(set) var recoveryGracefulStopPersistenceFinished = false
     private var recoveryDidRequestBackpressureStop = false
+    private var recoveryStatusFastPollCount = 0
+    private var recoveryStatusFrozenFastPollCount = 0
     private var recoveryBackpressureMonitor = OwnerTruthLiveBackpressureMonitor()
     var publicationProgress: OwnerTruthLiveRecoveryProgress? { recoveryProgress }
     var isPartialRecoveryPublication: Bool { recoveryProgress?.publication?.isPartial == true }
@@ -1918,6 +1922,7 @@ final class EchoLiveMemoryCaptureCoordinator {
     private static let canonicalPersistenceRecoveryByteLimit = 4 * 1_024 * 1_024
     private var isAcknowledgingInFlightTurn = false
     private var closeRequestPersisted = false
+    private var closeWatermarkPersisted = false
     private var closeIntentPersisted = false
     private var closeIntentPersistenceInFlight = false
     private var isCaptureOpen = true
@@ -2245,6 +2250,7 @@ final class EchoLiveMemoryCaptureCoordinator {
 
     deinit {
         recoveryTimer?.cancel()
+        recoveryTimerID = nil
         recoveryTimeout?.cancel()
         releaseCriticalDiagnosticsPin()
         deliveryStatusTimeoutWorkItem?.cancel()
@@ -2656,7 +2662,6 @@ final class EchoLiveMemoryCaptureCoordinator {
             startDispatchState = snapshot.startDispatchState
             recoveryAccepted = snapshot.acceptedRecoveryProtocol == "live-recovery-v1"
             recoveryProgress = snapshot.recoveryProgress
-            if recoveryAccepted { scheduleRecoveryPulse(after: 0) }
             if snapshot.hasCanonicalOverflowGap {
                 markCanonicalPersistenceOverflow()
                 canonicalOverflowGapNeedsPersistence = false
@@ -2676,6 +2681,7 @@ final class EchoLiveMemoryCaptureCoordinator {
             closeRequestPersisted = snapshot.closeRequestedLastClientSequenceNumber != nil
             closeIntentPersisted = snapshot.isClosing
             isRestoringLegacyClosingOutbox = snapshot.isClosing && !recoveryAccepted
+            if recoveryAccepted { scheduleRecoveryPulse(after: 0) }
             if snapshot.isClosing && queuedTurns.isEmpty && !recoveryAccepted {
                 // Legacy snapshots did not persist the end command. With no
                 // remaining stable append command, starting a new interview
@@ -2824,6 +2830,7 @@ final class EchoLiveMemoryCaptureCoordinator {
         let productSessionID = productSessionID
         let store = liveTurnOutboxStore
         closeRequestPersisted = true
+        closeWatermarkPersisted = false
         persistenceQueue.async { [weak self] in
             let result = Result {
                 try store.markClosing(
@@ -2836,6 +2843,7 @@ final class EchoLiveMemoryCaptureCoordinator {
                 guard let self else { return }
                 switch result {
                 case .success:
+                    self.closeWatermarkPersisted = true
                     self.scheduleRecoveryPulse(after: 0)
                     self.armClosingProgressDeadline(stage: "closeWatermarkPersisted")
                     self.ensureNaturalInputSession()
@@ -2843,6 +2851,7 @@ final class EchoLiveMemoryCaptureCoordinator {
                 case .failure(let error):
                     self.recordFirstCaptureFailure(stage: .closeWatermark, error: error)
                     self.closeRequestPersisted = false
+                    self.closeWatermarkPersisted = false
                     self.state = .unavailable
                 }
             }
@@ -3384,11 +3393,24 @@ final class EchoLiveMemoryCaptureCoordinator {
     }
 
     private func scheduleRecoveryPulse(after delay: TimeInterval) {
-        guard recoveryAccepted, recoveryOperationID == nil, !recoveryPublicationSettled else { return }
+        guard recoveryAccepted, recoveryOperationID == nil else { return }
+        if recoveryPublicationSettled {
+            recoveryTimer?.cancel()
+            recoveryTimerID = nil
+            recoveryTimer = nil
+            return
+        }
         recoveryTimer?.cancel()
-        recoveryTimer = deliveryObservationSchedule(delay) { [weak self] in
-            self?.recoveryTimer = nil
-            self?.runRecoveryPulse()
+        let timerID = UUID()
+        recoveryTimerID = timerID
+        let item = deliveryObservationSchedule(delay) { [weak self] in
+            guard let self, self.recoveryTimerID == timerID else { return }
+            self.recoveryTimerID = nil
+            self.recoveryTimer = nil
+            self.runRecoveryPulse()
+        }
+        if recoveryTimerID == timerID {
+            recoveryTimer = item
         }
     }
 
@@ -3432,8 +3454,9 @@ final class EchoLiveMemoryCaptureCoordinator {
                             }
                         }
                         if self.candidateReviewPolicyAvailable() { authorize() }
-                        else { self.candidateReviewPolicyRefresh { ready in
+                        else { self.candidateReviewPolicyRefresh { [weak self] ready in
                             DispatchQueue.main.async {
+                                guard let self, self.recoveryOperationID == operation else { return }
                                 if ready { authorize() }
                                 else { self.sendRecoveryControl(client: client, authority: authority,
                                     vaultID: vaultID, sessionID: sessionID, operation: operation) }
@@ -3507,7 +3530,7 @@ final class EchoLiveMemoryCaptureCoordinator {
                                 }
                             }
                             self.replayRecoveryHeadIfNeeded(client: client, authority: authority,
-                                vaultID: vaultID, operation: operation)
+                                vaultID: vaultID, operation: operation, completedAction: action)
                         }
                     }
                 }
@@ -3515,15 +3538,109 @@ final class EchoLiveMemoryCaptureCoordinator {
         }
     }
 
+    // Subdivide just the first eligible status interval. Never speed up close,
+    // re-authorization, gap repair, failed requests or delivery retries.
+    private var canUseFastRecoveryStatusPoll: Bool {
+        let finalSequence = lastClientSequenceNumber
+        guard isFinishing,
+              recoveryPublicationAuthorized,
+              closeRequestPersisted,
+              pendingPersistenceCount == 0,
+              unsealedCanonicalTurnCount == 0,
+              canonicalConflictCount == 0,
+              finalSequence > 0,
+              queuedTurns.isEmpty,
+              inFlightTurn == nil,
+              !isAcknowledgingInFlightTurn,
+              let progress = recoveryProgress,
+              progress.state == .repairing || progress.state == .frozen,
+              progress.missingRanges.isEmpty,
+              progress.rangeOffset == 0,
+              progress.publication?.isPartial != true,
+              progress.backlog?.budgetExhausted != true,
+              !progress.rangePageTruncated,
+              progress.nextRangeOffset == nil,
+              progress.endPositionKnown,
+              progress.finalSequence == finalSequence,
+              progress.continuousSequence == finalSequence,
+              progress.highestSeenSequence == finalSequence else { return false }
+        return progress.publication == nil || progress.publication?.state == "pending"
+    }
+
+    private func nextRecoveryStatusPollDelay() -> TimeInterval {
+        guard isFinishing else { return 20 }
+        let fastDelays: [TimeInterval] = [1, 2, 2]
+        guard canUseFastRecoveryStatusPoll else { return 5 }
+        if recoveryStatusFastPollCount < fastDelays.count {
+            let delay = fastDelays[recoveryStatusFastPollCount]
+            recoveryStatusFastPollCount += 1
+            return delay
+        }
+        // Bridge the first two adjacent 5s gaps (5~10s and 10~15s) after the
+        // session is truly frozen and still pending with at most two extra
+        // read-only status polls total, then return to 5s.
+        let frozenFollowUpDelays: [TimeInterval] = [2, 3, 2, 3]
+        guard recoveryProgress?.state == .frozen,
+              recoveryProgress?.publication?.state == "pending",
+              recoveryStatusFrozenFastPollCount < frozenFollowUpDelays.count else {
+            return 5
+        }
+        let delay = frozenFollowUpDelays[recoveryStatusFrozenFastPollCount]
+        recoveryStatusFrozenFastPollCount += 1
+        return delay
+    }
+
+    // When a pre-finish heartbeat succeeds after finish/close intent persisted
+    // and every local/remote completeness invariant is already proven, dispatch
+    // the deferred close immediately instead of waiting on the 5s fallback.
+    private func canCloseImmediatelyAfterHeartbeat(completedAction: String?) -> Bool {
+        let finalSequence = lastClientSequenceNumber
+        guard completedAction == "heartbeat",
+              isFinishing,
+              recoveryPublicationAuthorized,
+              closeRequestPersisted,
+              closeWatermarkPersisted,
+              closeIntentPersisted,
+              !closeIntentPersistenceInFlight,
+              durableCaptureHandoffComplete,
+              !hasCanonicalPersistenceOverflow,
+              pendingPersistenceCount == 0,
+              pendingCanonicalHandoffCount == 0,
+              pendingCanonicalRecoveryCount == 0,
+              unsealedCanonicalTurnCount == 0,
+              canonicalConflictCount == 0,
+              finalSequence > 0,
+              queuedTurns.isEmpty,
+              inFlightTurn == nil,
+              !isAcknowledgingInFlightTurn,
+              let progress = recoveryProgress,
+              progress.state == .collecting,
+              !progress.endPositionKnown,
+              progress.finalSequence == nil,
+              progress.missingRanges.isEmpty,
+              progress.rangeOffset == 0,
+              progress.publication?.isPartial != true,
+              progress.backlog?.budgetExhausted != true,
+              !progress.rangePageTruncated,
+              progress.nextRangeOffset == nil,
+              progress.continuousSequence == finalSequence,
+              progress.highestSeenSequence == finalSequence else { return false }
+        return progress.publication == nil || progress.publication?.state == "pending"
+    }
+
     private func replayRecoveryHeadIfNeeded(client: OwnerTruthLiveRecoveryClient,
-        authority: OwnerTruthInterviewNaturalInputRequestAuthority, vaultID: OwnerTruthVaultID, operation: UUID) {
+        authority: OwnerTruthInterviewNaturalInputRequestAuthority, vaultID: OwnerTruthVaultID, operation: UUID,
+        completedAction: String? = nil) {
         // The append callback may still be in flight. Only a classified unknown
         // write or a cold-restored exposure is eligible for the durable claim.
         guard let head = queuedTurns.first,
               [.outcomeUnknown, .mayExpose, .authenticationRetryExposed].contains(head.dispatchState),
               naturalInputUseCase?.viewState.phase != .submitting,
               !isAcknowledgingInFlightTurn else {
-            finishRecoveryOperation(operation, delay: isFinishing ? 5 : 20)
+            let delay = canCloseImmediatelyAfterHeartbeat(completedAction: completedAction)
+                ? 0
+                : nextRecoveryStatusPollDelay()
+            finishRecoveryOperation(operation, delay: delay)
             advanceNaturalInputPipeline(); return
         }
         let store = liveTurnOutboxStore, lease = accountLease, session = productSessionID
@@ -3584,7 +3701,7 @@ final class EchoLiveMemoryCaptureCoordinator {
         recoveryOperationID = nil; recoveryTimeout?.cancel(); recoveryTimeout = nil
         // Unknown writes retain their disk record even after a partial publication.
         if recoveryPublicationSettled {
-            recoveryTimer?.cancel(); recoveryTimer = nil
+            recoveryTimer?.cancel(); recoveryTimer = nil; recoveryTimerID = nil
             onCaptureOwnershipReleaseEligibilityChange?(); return
         }
         if !isFinishing, !recoveryDidRequestBackpressureStop {
@@ -6401,6 +6518,72 @@ final class EchoLiveMemoryRecoveryService {
     }
 }
 
+/// One watch per transport. An initial missing route or a transient hand-off
+/// does not qualify. No inference from elapsed speech, silence or HTTP latency.
+private final class EchoLivePathWatch {
+    private let monitor = NWPathMonitor()
+    private var sawRoute = false
+    private var pending: UUID?
+    private var requested = false
+    private var finishing = false
+    private let sendIfIdle: (LiveTransportAction) -> Bool
+
+    init(sendIfIdle: @escaping (LiveTransportAction) -> Bool) {
+        self.sendIfIdle = sendIfIdle
+        #if !LIVE_MANAGER_CONTROLLED_SDK
+        monitor.pathUpdateHandler = { [weak self] path in self?.observe(path.status) }
+        monitor.start(queue: .main)
+        #endif
+    }
+
+    deinit { monitor.cancel() }
+
+    // A positive SDK return accepts the command, not the disconnect.
+    // Keep the capture open until the operation's real terminal callback.
+    func requestDisconnect() -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !requested, !finishing else { return false }
+        finishing = true
+        guard sendIfIdle(.finishConnection) else {
+            finishing = false
+            return false
+        }
+        pending = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.cancelOnceIfIdle()
+        }
+        return true
+    }
+
+    private func cancelOnceIfIdle() {
+        guard !requested else { return }
+        requested = true
+        if !sendIfIdle(.cancel) { requested = false }
+    }
+
+    func observe(_ status: NWPath.Status) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if status == .satisfied { sawRoute = true }
+        guard status == .unsatisfied else {
+            pending = nil
+            return
+        }
+        guard sawRoute, !requested, pending == nil else { return }
+        let ticket = UUID()
+        pending = ticket
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.pending == ticket else { return }
+            self.pending = nil
+            #if !LIVE_MANAGER_CONTROLLED_SDK
+            guard self.monitor.currentPath.status == .unsatisfied else { return }
+            #endif
+            // A busy turn is protected. A later, distinct outage can
+            // still qualify once that turn has drained.
+            self.cancelOnceIfIdle()
+        }
+    }
+}
+
 final class EchoViewController: UIViewController {
     #if LIVE_MANAGER_CONTROLLED_SDK
     // Exercise the provider fallback independently from the default personal route.
@@ -6827,6 +7010,20 @@ final class EchoViewController: UIViewController {
     private var isStoppingForDelayedReply = false
     private var isStoppingForNeutralSafety = false
     private var isStoppingVoiceCaptureManually = false
+    private var livePathWatch: EchoLivePathWatch?
+
+    /// Interrupt just this transport for later resume. Normal end, background
+    /// suspension and inactivity continue to use their own close paths.
+    @discardableResult
+    func requestLiveTransportDisconnect() -> Bool {
+        livePathWatch?.requestDisconnect() ?? false
+    }
+
+    #if LIVE_MANAGER_CONTROLLED_SDK
+    func setRecoveryUtteranceActiveForTesting(_ value: Bool) { recoveryUserUtteranceActive = value }
+    func observeLivePathForTesting(_ status: NWPath.Status) { livePathWatch?.observe(status) }
+    #endif
+
     private var isUserControlledLiveSessionOpen = false {
         didSet {
             if isUserControlledLiveSessionOpen && !oldValue {
@@ -6837,6 +7034,8 @@ final class EchoViewController: UIViewController {
             }
             if isViewLoaded { updateOwnerTruthInterviewNaturalInputProductEntryVisibility() }
             if !isUserControlledLiveSessionOpen {
+                livePathWatch = nil
+                isLiveVoiceTransportSuspended = false
                 cancelLiveSessionLimit()
                 cancelLiveUserInactivityTimeout()
                 cancelLivePlaybackReceipt(reason: "liveSessionClosed")
@@ -6849,7 +7048,40 @@ final class EchoViewController: UIViewController {
     /// The business-level Live conversation stays open while an underlying
     /// recorder/provider transport is recoverable. The next mic tap resumes
     /// transport instead of accidentally committing the whole conversation.
-    private var isLiveVoiceTransportSuspended = false
+    private var isLiveVoiceTransportSuspended = false {
+        didSet {
+            if isLiveVoiceTransportSuspended { livePathWatch = nil }
+            if isViewLoaded { endSuspendedLiveButton.isHidden = !canEndSuspendedLive }
+        }
+    }
+    private var canEndSuspendedLive: Bool {
+        isUserControlledLiveSessionOpen && isLiveVoiceTransportSuspended && !isSuspendedByAppLifecycle
+    }
+    private lazy var endSuspendedLiveButton: UIButton = {
+        let button = UIButton(type: .system)
+        button.setTitle("结束", for: .normal)
+        button.accessibilityLabel = "结束本次实时对话"
+        button.accessibilityIdentifier = "echoEndSuspendedLive"
+        button.tintColor = DJDesignTokens.Color.accentDeep
+        button.isHidden = true
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.addTarget(self, action: #selector(endSuspendedLive), for: .touchUpInside)
+        return button
+    }()
+
+    @objc private func endSuspendedLive() {
+        guard canEndSuspendedLive, validateEchoAccountLease(at: .ui, reason: "endSuspendedLive") else { return }
+        stopVoiceCapture()
+    }
+
+    private func displayLiveInterruption() {
+        guard canEndSuspendedLive else { return }
+        endSuspendedLiveButton.isHidden = false
+        micButton.accessibilityLabel = "重新连接语音"
+        renderVoiceStatus(text: "语音已中断，点麦克风重连后请再说一次", isVisible: true,
+                          accessibilityIdentifier: "echoLiveTransportInterrupted")
+    }
+
     /// Stable product-level identity reused when a provider connection is
     /// rebuilt. It is cleared only when the user closes the Live session.
     private var liveProductSessionID: String?
@@ -7436,6 +7668,13 @@ final class EchoViewController: UIViewController {
         }
         view.addSubview(micRingView)
         view.addSubview(micButton)
+        view.addSubview(endSuspendedLiveButton)
+        NSLayoutConstraint.activate([
+            endSuspendedLiveButton.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 16),
+            endSuspendedLiveButton.centerYAnchor.constraint(equalTo: micButton.centerYAnchor),
+            endSuspendedLiveButton.widthAnchor.constraint(equalToConstant: 64),
+            endSuspendedLiveButton.heightAnchor.constraint(equalToConstant: 48)
+        ])
         // Legacy query button is intentionally not installed on the product page.
         if shouldShowOwnerTruthInterviewNaturalInputEntry {
             view.addSubview(ownerTruthInterviewNaturalInputEntryButton)
@@ -9275,6 +9514,7 @@ final class EchoViewController: UIViewController {
 
     private func render(state: EchoInteractionState) {
         currentState = state
+        defer { displayLiveInterruption() }
         switch state { case .speaking, .listening, .thinking: cloudOrb.speaking = true; default: cloudOrb.speaking = false }
         #if DEBUG
         if case .listening = state {
@@ -13693,6 +13933,7 @@ final class EchoViewController: UIViewController {
             stopVoiceCapture(); return
         }
         if isUserControlledLiveSessionOpen, isLiveVoiceTransportSuspended {
+            cancelLiveUserInactivityTimeout()
             isLiveVoiceTransportSuspended = false
             startVoiceCapture()
             return
@@ -15441,7 +15682,7 @@ final class EchoViewController: UIViewController {
     private func armLiveUserInactivityTimeout(reason: String) {
         cancelLiveUserInactivityTimeout()
         guard isUserControlledLiveSessionOpen, !isLiveFarewellActive,
-              viewModel.turnPhase == .listening else { return }
+              canEndSuspendedLive || viewModel.turnPhase == .listening else { return }
         liveUserInactivityGeneration &+= 1
         let timerGeneration = liveUserInactivityGeneration
         let accountLease = echoAccountLease
@@ -15452,7 +15693,7 @@ final class EchoViewController: UIViewController {
                   self.echoAccountLease == accountLease,
                   self.activeVoiceInteractionLifecycleToken == lifecycleToken,
                   self.liveUserInactivityGeneration == timerGeneration,
-                  self.viewModel.turnPhase == .listening else {
+                  self.canEndSuspendedLive || self.viewModel.turnPhase == .listening else {
                 return
             }
             PrivacySafeDiagnostics.log(
@@ -16134,8 +16375,15 @@ final class EchoViewController: UIViewController {
                 guard granted else {
                     launchAttempt.finish("permissionDenied")
                     self.activeVoiceLaunchAttempt = nil
-                    self.isUserControlledLiveSessionOpen = false
+                    if self.isUserControlledLiveSessionOpen,
+                       let initial = launchAttempt.initialCaptureID,
+                       self.liveMemoryCaptureCoordinator?.id == initial {
+                        self.isLiveVoiceTransportSuspended = true
+                    } else {
+                        self.isUserControlledLiveSessionOpen = false
+                    }
                     self.activeVoiceInteractionLifecycleToken = nil
+                    if self.canEndSuspendedLive { self.armLiveUserInactivityTimeout(reason: "resumePermissionDenied") }
                     MicrophonePermissionManager.shared.showPermissionDeniedAlert(on: self)
                     self.viewModel.fail("需要麦克风权限，才能听见您的声音")
                     return
@@ -17443,6 +17691,13 @@ final class EchoViewController: UIViewController {
                 _ = launchAttempt?.finishIfTimedOut()
             }
         }
+        // A failed reconnect owns only the replacement transport. Keep the
+        // original open capture reachable for explicit or inactivity close.
+        let retainOpenCapture = isUserControlledLiveSessionOpen
+            && launchAttempt?.initialCaptureID != nil
+            && launchAttempt?.initialCaptureID == liveMemoryCaptureCoordinator?.id
+            && liveMemoryCaptureCoordinator?.acceptsTurns == true
+            && launchAttempt?.accountLease == echoAccountLease
         let shouldFinishCapture: Bool
         if let launchAttempt {
             shouldFinishCapture = liveMemoryCaptureCoordinator != nil
@@ -17459,8 +17714,12 @@ final class EchoViewController: UIViewController {
             DialogEngineManager.shared.stopDialog()
         }
         lastEchoRuntimeFallbackReason = reason
-        isUserControlledLiveSessionOpen = false
-        isLiveVoiceTransportSuspended = false
+        if retainOpenCapture {
+            isLiveVoiceTransportSuspended = true
+        } else {
+            isUserControlledLiveSessionOpen = false
+            isLiveVoiceTransportSuspended = false
+        }
         if shouldFinishCapture { finishLiveMemoryCaptureIfNeeded() }
         if launchAttempt == nil
             || activeEchoAudioOwnerLease?.leaseId != launchAttempt?.initialAudioLeaseID {
@@ -17495,6 +17754,10 @@ final class EchoViewController: UIViewController {
             isVisible: true,
             accessibilityIdentifier: "echoRealtimeVoiceCredentialBlocked"
         )
+        if retainOpenCapture {
+            displayLiveInterruption()
+            armLiveUserInactivityTimeout(reason: "liveReconnectFailed")
+        }
         #if DEBUG
         voiceLaunchTerminalCompletionForTesting?(reason)
         #endif
@@ -17816,6 +18079,23 @@ extension EchoViewController: DialogEngineDelegate {
             self.viewModel.beginVoiceInteraction()
             self.startLiveSessionLimitIfNeeded()
             self.armLiveUserInactivityTimeout(reason: "dialogStarted")
+            self.livePathWatch = nil
+            guard self.isUserControlledLiveSessionOpen, let session = self.liveProductSessionID,
+                  let capture = self.liveMemoryCaptureCoordinator,
+                  let control = DialogEngineManager.shared.liveTransportControl() else { return }
+            self.livePathWatch = EchoLivePathWatch { [weak self, weak capture] action in
+                guard let self, let capture, self.liveMemoryCaptureCoordinator === capture,
+                      capture.acceptsTurns, self.liveProductSessionID == session,
+                      self.activeVoiceInteractionLifecycleToken == receivedToken,
+                      self.echoAccountLease == receivedLease, self.ownsCurrentDialogEngineBinding(),
+                      self.isUserControlledLiveSessionOpen, !self.isLiveVoiceTransportSuspended,
+                      !self.isSuspendedByAppLifecycle, UIApplication.shared.applicationState == .active,
+                      self.viewModel.turnPhase == .listening, !self.recoveryUserUtteranceActive,
+                      !self.liveLimitAwaitingReply, self.pendingLivePlaybackReceipt == nil,
+                      !self.hasTencentDigitalHumanProviderSpeechInFlight,
+                      !self.isLiveFarewellActive, !self.isStoppingVoiceCaptureManually else { return false }
+                return control(action)
+            }
         }
     }
 
@@ -18485,6 +18765,7 @@ extension EchoViewController {
         voiceLaunchDiagnosticStoreForTesting = store
     }
 
+    func fireLiveInactivityForTesting() { liveUserInactivityWorkItem?.perform() }
     func cancelVoiceLaunchForTesting() { stopVoiceCapture() }
 
     var isVoiceIdleForTesting: Bool {

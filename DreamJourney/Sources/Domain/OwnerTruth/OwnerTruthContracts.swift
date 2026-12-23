@@ -17046,7 +17046,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             )
             envelope.pendingTurns.append(StoredTurn(
                 delivery: delivery,
-                contentHash: Self.contentHash(for: delivery),
+                contentHash: try Self.contentHash(for: delivery),
                 dispatchState: .preparedNotExposed,
                 frozenAppendCommand: nil,
                 frozenPayloadHash: nil,
@@ -17832,7 +17832,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
               sequences.allSatisfy({ $0 > 0 && $0 <= envelope.lastClientSequenceNumber }),
               Set(envelope.pendingTurns.map(\.delivery.messageID)).count == envelope.pendingTurns.count,
               envelope.pendingTurns.allSatisfy({
-                  guard contentHash(for: $0.delivery) == $0.contentHash else { return false }
+                  guard (try? contentHash(for: $0.delivery)) == $0.contentHash else { return false }
                   if let command = $0.frozenAppendCommand {
                       guard command.messageID == $0.delivery.messageID,
                             command.commandID == $0.delivery.commandID,
@@ -18195,7 +18195,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             )
             envelope.pendingTurns.append(StoredTurn(
                 delivery: delivery,
-                contentHash: Self.contentHash(for: delivery),
+                contentHash: try Self.contentHash(for: delivery),
                 dispatchState: .preparedNotExposed,
                 frozenAppendCommand: nil,
                 frozenPayloadHash: nil,
@@ -18290,14 +18290,25 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         return normalized
     }
 
-    private static func contentHash(for delivery: OwnerTruthInterviewLiveTurnDelivery) -> String {
-        digest([
+    private static func contentHash(for delivery: OwnerTruthInterviewLiveTurnDelivery) throws -> String {
+        let capturedAt: String
+        do {
+            let encoded = try encoder().encode([delivery.capturedAt])
+            let decoded = try decoder().decode([String].self, from: encoded)
+            guard decoded.count == 1, let value = decoded.first, !value.isEmpty else {
+                throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
+            }
+            capturedAt = value
+        } catch {
+            throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
+        }
+        return digest([
             "owner-truth-live-turn-v1",
             delivery.commandID,
             delivery.messageID.rawValue.uuidString.lowercased(),
             String(delivery.clientSequenceNumber),
             delivery.role.rawValue,
-            ISO8601DateFormatter().string(from: delivery.capturedAt),
+            capturedAt,
             delivery.text,
         ].map { "\($0.utf8.count):\($0)" }.joined(separator: "|"))
     }

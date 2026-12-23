@@ -1224,6 +1224,126 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNil(try pair("q5", "河边谁送的", "家里谁送的？"))
     }
 
+    func testLiveSealedQuestionAcceptsOnlyCompleteEquivalentYearsAndKeepsFinal() throws {
+        let pairs = [
+            ("只问二〇〇七年他做什么", "只问 2007 年他做什么？"),
+            ("只问二零零七年他做什么", "只问2007年他做什么。"),
+            ("一九九八年和二〇〇七年", "1998年和2007年？"),
+            ("只问2007年", "只问二〇〇七年？"),
+            ("只问2007年", "只问2007，年？"),
+            ("只问二〇〇七年", "只问二〇〇七，年？"),
+            ("不，我不问现在，只问二〇〇七年禾苗做什么", "不，我不问现在，只问2007年禾苗做什么？")
+        ]
+        for (interim, final) in pairs {
+            let engine = UUID(), operation = UUID()
+            let router = DialogProviderCanonicalIngressRouter()
+            router.install(engineGeneration: engine, dialogOperationID: operation, deliver: { _,_ in })
+            var gate = LiveSealedQuestionGate(operation: operation, engine: engine)
+            func put(_ kind: DialogProviderCanonicalIngressKind, _ fields: [String:Any]) throws -> LiveSealedQuestion? {
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                let receipt = try XCTUnwrap(router.freeze(kind: kind, data: data, engineGeneration: engine))
+                return gate.observe(kind, data: data, result: receipt)
+            }
+            XCTAssertNil(try put(.asrInfo, ["question_id":"year"]))
+            XCTAssertNil(try put(.asrResponse, ["results":[["text":interim,"is_interim":true]]]))
+            XCTAssertNil(try put(.asrResponse, ["results":[["text":final,"is_interim":false]]]))
+            XCTAssertNil(gate.current)
+            // Exact final redelivery is allowed, but never creates a second request.
+            XCTAssertNil(try put(.asrResponse, ["results":[["text":final,"is_interim":false]]]))
+            let question = try XCTUnwrap(put(.asrEnded, [:]), interim)
+            XCTAssertEqual(question.text, final)
+            XCTAssertEqual(question.operation, operation)
+            XCTAssertEqual(question.engine, engine)
+            XCTAssertTrue(gate.claim(question, playback: false))
+            XCTAssertFalse(gate.claim(question, playback: false))
+            XCTAssertTrue(gate.claim(question, playback: true))
+            XCTAssertFalse(gate.claim(question, playback: true))
+            XCTAssertNil(try put(.asrEnded, [:]))
+            XCTAssertNil(gate.lastBlock)
+            XCTAssertNil(gate.lastTextConflictSource)
+        }
+    }
+
+    func testLiveSealedQuestionYearComparisonRejectsAmbiguityAndMeaningChanges() throws {
+        let pairs = [
+            ("只问二〇〇七年", "只问2008年"),
+            ("只问二〇〇七年", "只问2007"),
+            ("只问二千零七年", "只问2007年"),
+            ("只问二0〇七年", "只问2007年"),
+            ("只问〇〇〇七年", "只问0007年"),
+            ("只问一二〇〇七年", "只问12007年"),
+            ("只问二〇〇七〇年", "只问20070年"),
+            ("只问二〇，〇七年", "只问2007年"),
+            ("只问二〇 〇七年", "只问2007年"),
+            ("只问二〇〇七年", "只问2，007年"),
+            ("只问二〇〇七年", "只问20。07年"),
+            ("只问一，二〇〇七年", "只问一，2007年"),
+            ("只问一 二〇〇七年", "只问一 2007年"),
+            ("只问一万二〇〇七年", "只问一万2007年"),
+            ("只问1.二〇〇七年", "只问1.2007年"),
+            ("只问1点二〇〇七年", "只问1点2007年"),
+            ("只问-二〇〇七年", "只问-2007年"),
+            ("只问+二〇〇七年", "只问+2007年"),
+            ("只问−二〇〇七年", "只问−2007年"),
+            ("只问±二〇〇七年", "只问±2007年"),
+            ("只问二〇〇七年何苗的职业", "只问2007年禾苗的职业"),
+            ("不问现在只问二〇〇七年", "问现在只问2007年"),
+            ("二〇〇七年他做什么", "2007年她做什么"),
+            ("只问二〇〇七年", "只问2007年职业")
+        ]
+        for (interim, final) in pairs + pairs.map({ ($0.1, $0.0) }) {
+            let engine = UUID(), operation = UUID()
+            let router = DialogProviderCanonicalIngressRouter()
+            router.install(engineGeneration: engine, dialogOperationID: operation, deliver: { _,_ in })
+            var gate = LiveSealedQuestionGate(operation: operation, engine: engine)
+            func put(_ kind: DialogProviderCanonicalIngressKind, _ fields: [String:Any]) throws -> LiveSealedQuestion? {
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                let receipt = try XCTUnwrap(router.freeze(kind: kind, data: data, engineGeneration: engine))
+                return gate.observe(kind, data: data, result: receipt)
+            }
+            XCTAssertNil(try put(.asrInfo, ["question_id":"year"]))
+            XCTAssertNil(try put(.asrResponse, ["results":[["text":interim,"is_interim":true]]]))
+            XCTAssertNil(try put(.asrResponse, ["results":[["text":final,"is_interim":false]]]))
+            XCTAssertNil(try put(.asrEnded, [:]), "\(interim) -> \(final)")
+            XCTAssertEqual(gate.lastBlock, .textConflict)
+            XCTAssertEqual(gate.lastTextConflictSource, .interimFinalMismatch)
+            XCTAssertNil(gate.current)
+        }
+    }
+
+    func testLiveSealedQuestionEquivalentYearDoesNotRelaxFinalIdentityOrLength() throws {
+        for scenario in ["twoFinals", "missingInterim", "nonBoolean", "wrongID", "tooLong"] {
+            let engine = UUID(), operation = UUID()
+            let router = DialogProviderCanonicalIngressRouter()
+            router.install(engineGeneration: engine, dialogOperationID: operation, deliver: { _,_ in })
+            var gate = LiveSealedQuestionGate(operation: operation, engine: engine)
+            func put(_ kind: DialogProviderCanonicalIngressKind, _ fields: [String:Any]) throws -> LiveSealedQuestion? {
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                let receipt = try XCTUnwrap(router.freeze(kind: kind, data: data, engineGeneration: engine))
+                return gate.observe(kind, data: data, result: receipt)
+            }
+            XCTAssertNil(try put(.asrInfo, ["question_id":"year"]))
+            let prefix = scenario == "tooLong" ? String(repeating: "问", count: 513) : "只问"
+            if scenario != "missingInterim" {
+                XCTAssertNil(try put(.asrResponse, ["results":[["text":prefix + "二〇〇七年","is_interim":true]]]))
+            }
+            var fields: [String:Any] = ["results":[["text":prefix + "2007年","is_interim":scenario == "nonBoolean" ? "false" as Any : false as Any]]]
+            if scenario == "wrongID" { fields["question_id"] = "other" }
+            XCTAssertNil(try put(.asrResponse, fields))
+            if scenario == "twoFinals" {
+                XCTAssertNil(try put(.asrResponse, ["results":[["text":"只问二〇〇七年","is_interim":false]]]))
+            }
+            XCTAssertNil(try put(.asrEnded, [:]), scenario)
+            XCTAssertNil(gate.current)
+            if scenario == "twoFinals" {
+                XCTAssertEqual(gate.lastBlock, .textConflict)
+                XCTAssertEqual(gate.lastTextConflictSource, .distinctFinals)
+            }
+            if scenario == "tooLong" { XCTAssertEqual(gate.lastBlock, .invalidLength) }
+            if scenario == "missingInterim" { XCTAssertEqual(gate.lastBlock, .missingInterim) }
+        }
+    }
+
     func testLiveContextUpdateWaitsForDrainAndRejectsLateRead() {
         var state = LiveContextUpdateState()
         let operation = UUID()
@@ -2828,8 +2948,447 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
-    private func verifyRecoveryGracefulClose(waitForDeadline: Bool, tenMinute: Bool = false) throws {
+    func testLiveDisconnectExplicitEndReachesRecoveryPublicationWithoutLegacyEnd() throws {
+        let previous = UserManager.shared.currentUser
+        let runtime = AccountLeaseRuntime.shared
+        let owner = "interrupted-owner"
+        runtime.updateAuthorityEpoch("live-interruption")
+        runtime.publish(session: accountSession(subjectId: owner, vaultId: "interrupted-vault",
+            generation: 1, generationID: UUID()))
+        UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: owner, nickname: "Synthetic", phone: ""))
+        defer {
+            UserManager.shared.setSyntheticCurrentUserForTesting(previous)
+            runtime.publish(session: nil)
+        }
+        let lease = try XCTUnwrap(runtime.capture(forSubjectId: owner))
+        try verifyRecoveryGracefulClose(waitForDeadline: false, interrupted: lease)
+    }
+
+    @MainActor
+    func testRecoveryCompleteClosePollsStatusOnlyInBoundedBurst() throws {
+        try verifyRecoveryStatusSchedule(initialGap: false)
+    }
+
+    @MainActor
+    func testRecoveryGapWaitsForCompleteReceiptBeforeFasterStatusPolls() throws {
+        try verifyRecoveryStatusSchedule(initialGap: true)
+    }
+
+    @MainActor
+    func testRecoveryPartialPendingWaitsForCompleteReceiptBeforeFasterStatusPolls() throws {
+        try verifyRecoveryStatusSchedule(initialGap: false, initialPartial: true)
+    }
+
+    @MainActor
+    private func verifyRecoveryStatusSchedule(initialGap: Bool, initialPartial: Bool = false) throws {
         let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-controller-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var partial = initialPartial
+        var settled = false
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
+        var final: Int?
+        var version = 1
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : "repairing",
+                "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil, "receivedRanges": received ? [[1,1]] : [],
+                "missingRanges": final != nil && !received ? [[1,1]] : [], "rangeOffset": 0,
+                "rangePageTruncated": false, "snapshotRevision": 0]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = ["threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100, "threadVersion": 100, "authorityEpoch": 0,
+                    "state": "active", "boundary": "open", "productSessionId": "recovery-controller"]
+                value["snapshotRevision"] = 1
+                var publication: [String: Any] = ["snapshotRevision": 1, "state": settled ? "published" : "pending", "themeCount": settled ? 1 : 0]
+                if partial { publication["isPartial"] = true }
+                value["publication"] = publication
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID, expectedGeneration: 1)
+        }
+        client.startHandler = { command in Result {
+            var object: [String: Any] = ["schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                "vaultId": vault.rawValue, "receipt": ["status": "created", "threadId": command.threadID.rawValue.uuidString,
+                    "sessionId": command.sessionID.rawValue.uuidString, "threadVersion": 1, "sessionVersion": 1,
+                    "state": "active", "boundary": "open", "authorityEpoch": 0]]
+            object["recovery"] = try progressObject()
+            return try OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: object, expectedVaultID: vault)
+        } }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, productSessionID: "recovery-controller", liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(rootDirectory: root.appendingPathComponent("diagnostics")),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                if delay == 0 { DispatchQueue.main.async(execute: item) }
+                else { timers.append((delay, item)) }
+                return item
+            }, naturalInputPolicyAvailable: { true }, naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { true })
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let command = try XCTUnwrap(client.appendCommand)
+        client.completeDeferredAppend(.success(try interviewNaturalInputReceipt(vaultID: vault, append: command)))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: "recovery-controller"))?.pendingTurns.isEmpty == true
+        })
+        received = !initialGap
+        coordinator.finish()
+        let expected: [TimeInterval] = (initialGap || initialPartial ? [5] : []) + [1, 2, 2, 5]
+        for (step, delay) in expected.enumerated() {
+            func pendingIndex() -> Int? {
+                timers.lastIndex { !$0.1.isCancelled && $0.0 <= 5 }
+            }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                final != nil && pendingIndex() != nil
+            })
+            let timer = timers.remove(at: try XCTUnwrap(pendingIndex()))
+            XCTAssertEqual(timer.0, delay)
+            if initialPartial {
+                XCTAssertEqual(coordinator.isPartialRecoveryPublication, step == 0)
+            }
+            XCTAssertEqual(client.recoveryControls.filter { $0.0 == "close" }.count, 1)
+            received = true
+            partial = false
+            settled = step == expected.count - 1
+            timer.1.perform()
+        }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .pendingReview })
+        let controls = client.recoveryControls.drop { $0.0 != "close" }.map { $0.0 }
+        XCTAssertEqual(controls, ["close"] + Array(repeating: "status", count: expected.count))
+        XCTAssertFalse(timers.contains { !$0.1.isCancelled && $0.0 <= 5 })
+        XCTAssertTrue(client.endCommands.isEmpty)
+        XCTAssertTrue(client.admissionCommands.isEmpty)
+    }
+
+    @MainActor
+    func testRecoveryFrozenPendingReentryBridgesTwoAdjacentGapsThenReturnsToSlow() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 2, 3, 2, 3, 5, 5],
+            frozenFromStep: 3,
+            reenterFinishAtStep: 3
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenFromCloseStillCapsFollowUpAtTwoExtraStatusPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 2, 3, 2, 3, 5, 5],
+            frozenFromStep: 0
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenLateAfterSlowPollCapsFollowUpAtTwoExtraStatusPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 5, 2, 3, 2, 3, 5, 5],
+            frozenFromStep: 4
+        )
+    }
+
+    @MainActor
+    func testRecoveryRepairingPendingNeverUsesFrozenFollowUpPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 5, 5, 5, 5],
+            frozenFromStep: nil
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenWithoutPendingPublicationNeverUsesFollowUpPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 5, 5, 5, 5],
+            frozenFromStep: 0,
+            includePendingPublication: false
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenPartialOrErrorNeverUsesFollowUpPollsOrResetsCount() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 5],
+            frozenFromStep: 3,
+            partialAtStep: 3
+        )
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 2, 5, 3, 2, 3, 5, 5],
+            frozenFromStep: 3,
+            errorAtStep: 4
+        )
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 2, 3, 2, 5, 3, 5, 5],
+            frozenFromStep: 3,
+            errorAtStep: 6
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenGapNeverUsesFollowUpPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [1, 2, 2, 5],
+            frozenFromStep: 3,
+            gapAtStep: 3
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenUnauthorizedNeverUsesFastOrFollowUpPolls() throws {
+        try verifyRecoveryFrozenStatusSchedule(
+            expected: [5, 5, 5, 5, 5],
+            frozenFromStep: 0,
+            authorizePublication: false
+        )
+    }
+
+    @MainActor
+    func testRecoveryFrozenWithInFlightAppendNeverUsesFastOrFollowUpPolls() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-controller-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var settled = false
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
+        var final: Int?
+        var version = 1
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : "frozen",
+                "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil, "receivedRanges": received ? [[1, 1]] : [],
+                "missingRanges": final != nil && !received ? [[1, 1]] : [], "rangeOffset": 0,
+                "rangePageTruncated": false, "snapshotRevision": 0]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = ["threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100, "threadVersion": 100, "authorityEpoch": 0,
+                    "state": "active", "boundary": "open", "productSessionId": "recovery-controller"]
+                value["snapshotRevision"] = 1
+                value["publication"] = ["snapshotRevision": 1, "state": settled ? "published" : "pending",
+                    "themeCount": settled ? 1 : 0]
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID, expectedGeneration: 1)
+        }
+        client.startHandler = { command in Result {
+            var object: [String: Any] = ["schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                "vaultId": vault.rawValue, "receipt": ["status": "created", "threadId": command.threadID.rawValue.uuidString,
+                    "sessionId": command.sessionID.rawValue.uuidString, "threadVersion": 1, "sessionVersion": 1,
+                    "state": "active", "boundary": "open", "authorityEpoch": 0]]
+            object["recovery"] = try progressObject()
+            return try OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: object, expectedVaultID: vault)
+        } }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, productSessionID: "recovery-controller", liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(rootDirectory: root.appendingPathComponent("diagnostics")),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                if delay == 0 { DispatchQueue.main.async(execute: item) }
+                else { timers.append((delay, item)) }
+                return item
+            }, naturalInputPolicyAvailable: { true }, naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { true })
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let command = try XCTUnwrap(client.appendCommand)
+        received = true
+        coordinator.finish()
+        let expected: [TimeInterval] = [5, 5]
+        for (step, delay) in expected.enumerated() {
+            func pendingIndex() -> Int? {
+                timers.lastIndex { !$0.1.isCancelled && $0.0 <= 5 }
+            }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                final != nil && pendingIndex() != nil
+            })
+            XCTAssertEqual(timers.filter { !$0.1.isCancelled && $0.0 <= 5 }.count, 1)
+            let timer = timers.remove(at: try XCTUnwrap(pendingIndex()))
+            XCTAssertEqual(timer.0, delay)
+            XCTAssertEqual(client.recoveryControls.filter { $0.0 == "close" }.count, 1)
+            if step == expected.count - 1 {
+                client.completeDeferredAppend(.success(try interviewNaturalInputReceipt(vaultID: vault, append: command)))
+                XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                    (try? store.load(for: lease, productSessionID: "recovery-controller"))?.pendingTurns.isEmpty == true
+                })
+                settled = true
+            }
+            timer.1.perform()
+        }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .pendingReview })
+        let controls = client.recoveryControls.drop { $0.0 != "close" }.map { $0.0 }
+        XCTAssertEqual(controls, ["close"] + Array(repeating: "status", count: expected.count))
+        XCTAssertFalse(timers.contains { !$0.1.isCancelled && $0.0 <= 5 })
+        XCTAssertTrue(client.endCommands.isEmpty)
+        XCTAssertTrue(client.admissionCommands.isEmpty)
+    }
+
+    @MainActor
+    private func verifyRecoveryFrozenStatusSchedule(
+        expected: [TimeInterval],
+        frozenFromStep: Int?,
+        includePendingPublication: Bool = true,
+        partialAtStep: Int? = nil,
+        gapAtStep: Int? = nil,
+        errorAtStep: Int? = nil,
+        authorizePublication: Bool = true,
+        reenterFinishAtStep: Int? = nil
+    ) throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-controller-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var frozen = false
+        var partial = false
+        var errorNow = false
+        var settled = false
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
+        var final: Int?
+        var version = 1
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            let state: String = final == nil ? "collecting" : (frozen ? "frozen" : "repairing")
+            var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1, "version": version, "state": state,
+                "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil, "receivedRanges": received ? [[1, 1]] : [],
+                "missingRanges": final != nil && !received ? [[1, 1]] : [], "rangeOffset": 0,
+                "rangePageTruncated": false, "snapshotRevision": 0]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = ["threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100, "threadVersion": 100, "authorityEpoch": 0,
+                    "state": "active", "boundary": "open", "productSessionId": "recovery-controller"]
+                value["snapshotRevision"] = 1
+                if settled || includePendingPublication {
+                    var publication: [String: Any] = ["snapshotRevision": 1,
+                        "state": settled ? "published" : "pending", "themeCount": settled ? 1 : 0]
+                    if partial { publication["isPartial"] = true }
+                    value["publication"] = publication
+                }
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID, expectedGeneration: 1)
+        }
+        client.startHandler = { command in Result {
+            var object: [String: Any] = ["schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                "vaultId": vault.rawValue, "receipt": ["status": "created", "threadId": command.threadID.rawValue.uuidString,
+                    "sessionId": command.sessionID.rawValue.uuidString, "threadVersion": 1, "sessionVersion": 1,
+                    "state": "active", "boundary": "open", "authorityEpoch": 0]]
+            object["recovery"] = try progressObject()
+            return try OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: object, expectedVaultID: vault)
+        } }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            if errorNow { throw URLError(.timedOut) }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, productSessionID: "recovery-controller", liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(rootDirectory: root.appendingPathComponent("diagnostics")),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                if delay == 0 { DispatchQueue.main.async(execute: item) }
+                else { timers.append((delay, item)) }
+                return item
+            }, naturalInputPolicyAvailable: { true }, naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { authorizePublication },
+            candidateReviewPolicyRefresh: { $0(authorizePublication) })
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let command = try XCTUnwrap(client.appendCommand)
+        client.completeDeferredAppend(.success(try interviewNaturalInputReceipt(vaultID: vault, append: command)))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: "recovery-controller"))?.pendingTurns.isEmpty == true
+        })
+        received = gapAtStep != 0
+        frozen = frozenFromStep.map { 0 >= $0 } ?? false
+        partial = partialAtStep == 0
+        errorNow = errorAtStep == 0
+        coordinator.finish()
+        for (step, delay) in expected.enumerated() {
+            func pendingIndex() -> Int? {
+                timers.lastIndex { !$0.1.isCancelled && $0.0 <= 5 }
+            }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                final != nil && pendingIndex() != nil
+            })
+            XCTAssertEqual(timers.filter { !$0.1.isCancelled && $0.0 <= 5 }.count, 1)
+            if reenterFinishAtStep == step {
+                coordinator.finish()
+                XCTAssertEqual(timers.filter { !$0.1.isCancelled && $0.0 <= 5 }.count, 1)
+                XCTAssertEqual(client.recoveryControls.filter { $0.0 == "close" }.count, 1)
+            }
+            let timer = timers.remove(at: try XCTUnwrap(pendingIndex()))
+            XCTAssertEqual(timer.0, delay)
+            if let partialAtStep {
+                XCTAssertEqual(coordinator.isPartialRecoveryPublication, step == partialAtStep)
+            }
+            XCTAssertEqual(client.recoveryControls.filter { $0.0 == "close" }.count, 1)
+            let nextResponse = step + 1
+            received = nextResponse != gapAtStep
+            frozen = frozenFromStep.map { nextResponse >= $0 } ?? false
+            partial = nextResponse == partialAtStep
+            errorNow = nextResponse == errorAtStep
+            settled = step == expected.count - 1
+            timer.1.perform()
+        }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .pendingReview })
+        let controls = client.recoveryControls.drop { $0.0 != "close" }.map { $0.0 }
+        XCTAssertEqual(controls, ["close"] + Array(repeating: "status", count: expected.count))
+        XCTAssertFalse(timers.contains { !$0.1.isCancelled && $0.0 <= 5 })
+        XCTAssertTrue(client.endCommands.isEmpty)
+        XCTAssertTrue(client.admissionCommands.isEmpty)
+    }
+
+    @MainActor
+    private func verifyRecoveryGracefulClose(waitForDeadline: Bool, tenMinute: Bool = false,
+                                             interrupted: AccountLease? = nil) throws {
+        let (runtime, lease) = try interrupted.map { (AccountLeaseRuntime.shared, $0) } ?? makeActiveRuntime()
         let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-controller-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2889,7 +3448,19 @@ final class OwnerTruthContractsTests: XCTestCase {
         controller.installLiveMemoryCaptureForTesting(accountLease: lease, coordinator: coordinator)
         controller.bindPublicationPageForTesting(lease: lease, productSessionID: "recovery-controller")
         let started = Date()
-        if tenMinute {
+        if interrupted != nil {
+            controller.beginLiveLimitForTesting(now: 0)
+            controller.onDialogEnded(reason: .serverEnded)
+            let button = try XCTUnwrap(controller.view.subviews.first {
+                $0.accessibilityIdentifier == "echoEndSuspendedLive"
+            } as? UIButton)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { !button.isHidden })
+            XCTAssertTrue(coordinator.acceptsTurns)
+            XCTAssertFalse(client.recoveryControls.contains { $0.0 == "close" })
+            button.sendActions(for: .touchUpInside)
+            XCTAssertFalse(controller.liveLimitSessionOpenForTesting)
+            XCTAssertFalse(coordinator.acceptsTurns)
+        } else if tenMinute {
             var goodbye: (() -> Void)?
             var pauseCount = 0
             controller.beginLiveLimitForTesting(now: 0, pause: { pauseCount += 1; return true },
@@ -3350,6 +3921,84 @@ final class OwnerTruthContractsTests: XCTestCase {
 
     #if LIVE_MANAGER_CONTROLLED_SDK
     @MainActor
+    func testLiveTransportConnectionFinished() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportConnectionFinished")
+    }
+
+    @MainActor
+    func testLiveTransportActiveStalled() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterActiveStalled")
+    }
+
+    @MainActor
+    func testLiveTransportActivePrompt() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterActivePrompt")
+    }
+
+    @MainActor
+    func testLiveTransportActiveBusy() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterActiveBusy")
+    }
+
+    @MainActor
+    func testLiveTransportActiveOverlap() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterActiveOverlap")
+    }
+
+    @MainActor
+    func testLiveTransportOfflineOnlyCancelsCurrentIdleOperation() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterOffline")
+    }
+
+    @MainActor
+    func testLiveTransportEngineStop() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportEngineStop")
+    }
+
+    @MainActor
+    func testLiveTransportSessionFailed() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportSessionFailed")
+    }
+
+    @MainActor
+    func testLiveTransportEngineError() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportEngineError")
+    }
+
+    @MainActor
+    func testLiveTransportResumeFails() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeFails")
+    }
+
+    @MainActor
+    func testLiveTransportInactivity() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportInactivity")
+    }
+
+    @MainActor
+    func testLiveTransportResumeAfterEngineError() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterEngineError")
+    }
+
+    @MainActor
+    func testLiveTransportResumeAfterDisconnect() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "transportResumeAfterDisconnect")
+    }
+
+    @MainActor
     func testMICStopSealsCaptureBeforeNativeStopReturns() throws {
         installLiveReviewTestPolicy()
         try exerciseMICProductionManager(scenario: "stopClose")
@@ -3407,6 +4056,40 @@ final class OwnerTruthContractsTests: XCTestCase {
     func testPersonalLiveBargeWithoutPlayerOutputNeverCompletes() throws {
         installLiveReviewTestPolicy()
         try exerciseMICProductionManager(scenario: "personalBargeSilent")
+    }
+
+    @MainActor
+    func testPersonalLivePlayerFinishCannotDiscardLateDecoderTail() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargePCMDrain")
+    }
+
+    @MainActor
+    func testPersonalLivePlayerFinishCannotCertifyMissingOrMismatchedPCM() throws {
+        installLiveReviewTestPolicy()
+        for scenario in ["personalBargePCMMissing", "personalBargePCMHash", "personalBargePCMEmptyDecoder"] {
+            try XCTContext.runActivity(named: scenario) { _ in
+                try exerciseMICProductionManager(scenario: scenario)
+            }
+        }
+    }
+
+    @MainActor
+    func testPersonalLivePlayerFinishWithoutDecoderRetainsCompatibility() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargePCMNoDecoder")
+    }
+
+    @MainActor
+    func testPersonalLiveForeignStreamBeforeSynthesisEndNeverCompletes() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargePCMOtherStreamBeforeEnd")
+    }
+
+    @MainActor
+    func testPersonalLiveLateDecoderTailMatchesFieldCountsAndCompletesOnce() throws {
+        installLiveReviewTestPolicy()
+        try exerciseMICProductionManager(scenario: "personalBargePCMLateTail")
     }
 
     @MainActor
@@ -3518,7 +4201,8 @@ final class OwnerTruthContractsTests: XCTestCase {
         SpeechEngine.resetControlledBoundary()
         let controller = EchoViewController()
         let isBarge = scenario.hasPrefix("personalBarge")
-        let defaultPersonal = scenario == "farewellDefaultPersonal" || isBarge
+        let transport = scenario.hasPrefix("transport")
+        let defaultPersonal = scenario == "farewellDefaultPersonal" || isBarge || transport
         if scenario.hasPrefix("farewell") && !defaultPersonal {
             controller.forceProviderGroundingForTesting = true
         }
@@ -3624,8 +4308,8 @@ final class OwnerTruthContractsTests: XCTestCase {
                 if scenario == "handoff" { uptime += 1 }
                 done(true)
             }, configureSDK: nil, startSDK: nil, prepareAudio: nil,
-            capturesMemory: scenario.hasPrefix("farewell") || isBarge)
-        if scenario.hasPrefix("farewell") || isBarge {
+            capturesMemory: scenario.hasPrefix("farewell") || isBarge || transport)
+        if scenario.hasPrefix("farewell") || isBarge || transport {
             controller.setVoiceLaunchCaptureFactoryForTesting { currentLease, _ in
                 captureIndex += 1
                 let capture = EchoLiveMemoryCaptureCoordinator(accountLease: currentLease,
@@ -3690,11 +4374,160 @@ final class OwnerTruthContractsTests: XCTestCase {
             engine.emit(SEEngineError)
         } else {
             XCTAssertEqual(engine.count(SEDirectiveStartEngine), 1)
-            if scenario == "handoff" || scenario == "replacement" || scenario == "stopClose" || scenario.hasPrefix("farewell") || isBarge || scenario.hasPrefix("contextUpdate") {
+            if scenario == "handoff" || scenario == "replacement" || scenario == "stopClose" || scenario.hasPrefix("farewell") || isBarge || transport || scenario.hasPrefix("contextUpdate") {
                 if scenario == "handoff" { uptime += 3 }
                 engine.emit(SEEventSessionStarted)
                 XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { listening == 1 })
                 XCTAssertTrue(manager.isDialogActive)
+                if transport {
+                    XCTAssertTrue(manager.isRetrievalFirstLive)
+                    let capture = try XCTUnwrap(farewellCapture)
+                    let session = "native-farewell"
+                    capture.appendOwnerTurn("合成测试：我每周六整理工具柜。")
+                    func persisted() -> Bool {
+                        (try? farewellOutbox.load(for: lease, productSessionID: session))?.closeIntentRequestedAt != nil
+                    }
+                    XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) {
+                        (try? farewellOutbox.load(for: lease, productSessionID: session))?.ownerTurnCount == 1
+                    })
+                    let finish = { controller.view.subviews.first { $0.accessibilityIdentifier == "echoEndSuspendedLive" } as? UIButton }
+                    XCTAssertNotEqual(finish()?.isHidden, false)
+                    let staleCancel = manager.liveTransportControl()
+                    switch scenario {
+                    case let value where value.hasPrefix("transportResumeAfterActive"):
+                        let busy = value.hasSuffix("Busy")
+                        let prompt = value.hasSuffix("Prompt")
+                        let overlap = value.hasSuffix("Overlap")
+                        controller.observeLivePathForTesting(.satisfied)
+                        controller.setRecoveryUtteranceActiveForTesting(true)
+                        XCTAssertFalse(controller.requestLiveTransportDisconnect())
+                        XCTAssertEqual(engine.count(SEDirectiveEventFinishConnection), 0)
+                        controller.finishRecoveryUtteranceForTesting()
+                        let began = ProcessInfo.processInfo.systemUptime
+                        XCTAssertTrue(controller.requestLiveTransportDisconnect())
+                        XCTAssertFalse(controller.requestLiveTransportDisconnect())
+                        XCTAssertEqual(engine.count(SEDirectiveEventFinishConnection), 1)
+                        XCTAssertEqual(engine.count(SEDirectiveStopEngine), 0)
+                        if overlap { controller.observeLivePathForTesting(.unsatisfied) }
+                        if busy { controller.setRecoveryUtteranceActiveForTesting(true) }
+                        if prompt {
+                            engine.emit(SEEventConnectionFinished)
+                            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 0.8) { !manager.isDialogActive })
+                        } else if busy {
+                            XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.2) { engine.count(SEDirectiveStopEngine) > 0 })
+                            controller.finishRecoveryUtteranceForTesting()
+                            engine.emit(SEEventConnectionFinished)
+                        } else {
+                            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1.7) { engine.count(SEDirectiveStopEngine) == 1 })
+                            XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - began, 0.99)
+                            XCTAssertTrue(manager.isDialogActive)
+                            XCTAssertNotEqual(finish()?.isHidden, false)
+                            XCTAssertFalse(persisted())
+                            XCTAssertFalse(controller.requestLiveTransportDisconnect())
+                            XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 0.25) { engine.count(SEDirectiveStopEngine) > 1 })
+                            engine.emit(SEEngineStop)
+                        }
+                    case "transportResumeAfterOffline":
+                        XCTAssertNotNil(staleCancel)
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.1) { engine.count(SEDirectiveStopEngine) > 0 })
+                        controller.observeLivePathForTesting(.satisfied)
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        controller.observeLivePathForTesting(.satisfied)
+                        XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.1) { engine.count(SEDirectiveStopEngine) > 0 })
+                        controller.setRecoveryUtteranceActiveForTesting(true)
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.1) { engine.count(SEDirectiveStopEngine) > 0 })
+                        controller.observeLivePathForTesting(.satisfied)
+                        controller.finishRecoveryUtteranceForTesting()
+                        let lost = ProcessInfo.processInfo.systemUptime
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { engine.count(SEDirectiveStopEngine) == 1 })
+                        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - lost, 0.99)
+                        XCTAssertTrue(manager.isDialogActive)
+                        XCTAssertNotEqual(finish()?.isHidden, false)
+                        XCTAssertFalse(persisted())
+                        controller.observeLivePathForTesting(.satisfied)
+                        controller.observeLivePathForTesting(.unsatisfied)
+                        XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.1) { engine.count(SEDirectiveStopEngine) > 1 })
+                        engine.emit(SEEngineStop)
+                    case "transportConnectionFinished": engine.emit(SEEventConnectionFinished)
+                    case "transportEngineStop": engine.emit(SEEngineStop)
+                    case "transportEngineError", "transportResumeAfterEngineError": engine.emit(SEEngineError)
+                    default: engine.emit(SEEventSessionFailed)
+                    }
+                    XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) {
+                        manager.controlledCallbackDrainForTesting == 0 && finish()?.isHidden == false
+                    }, "Transport loss must expose an explicit end action")
+                    XCTAssertTrue(controller.liveLimitSessionOpenForTesting)
+                    XCTAssertTrue(capture.acceptsTurns)
+                    XCTAssertFalse(persisted())
+                    if scenario.hasPrefix("transportResumeAfter") {
+                        XCTAssertFalse(manager.isDialogActive)
+                        controller.onVoiceListeningForTesting { listening += 1 }
+                        controller.tapMicrophoneForTesting()
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) {
+                            SpeechEngine.instances.last !== engine
+                                && SpeechEngine.instances.last?.count(SEDirectiveStartEngine) == 1
+                        })
+                        let next = try XCTUnwrap(SpeechEngine.instances.last)
+                        guard next !== engine else { return }
+                        next.emit(SEEventSessionStarted)
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { listening == 2 })
+                        if scenario.hasPrefix("transportResumeAfterActive") {
+                            XCTAssertEqual(staleCancel?(.cancel), false)
+                            XCTAssertFalse(waitForOwnerTruthHTTPUI(timeout: 1.1) { next.count(SEDirectiveStopEngine) > 0 })
+                            XCTAssertEqual(engine.count(SEDirectiveStopEngine),
+                                           scenario.hasSuffix("Prompt") || scenario.hasSuffix("Busy") ? 0 : 1)
+                            XCTAssertEqual(next.count(SEDirectiveEventFinishConnection), 0)
+                        }
+                        if scenario == "transportResumeAfterOffline" {
+                            XCTAssertEqual(staleCancel?(.cancel), false)
+                            XCTAssertEqual(next.count(SEDirectiveStopEngine), 0)
+                            XCTAssertEqual(engine.count(SEDirectiveStopEngine), 1)
+                        }
+                        XCTAssertEqual(captureIndex, 1)
+                        XCTAssertTrue(capture.acceptsTurns)
+                        XCTAssertFalse(persisted())
+                        let spy = MICIngressDelegateSpy()
+                        let original = manager.delegate
+                        manager.delegate = spy
+                        defer { manager.delegate = original; controller.stopVoiceForTesting() }
+                        engine.emit(SEEventConnectionFinished)
+                        engine.emit(SEEngineError)
+                        let body = Data(#"{"question_id":"new","results":[{"text":"刚才说到哪儿了","is_interim":false}]}"#.utf8)
+                        next.emit(SEEventASRResponse, data: body)
+                        next.emit(SEEventASREnded)
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { manager.controlledCallbackDrainForTesting == 0 })
+                        XCTAssertEqual(spy.questions.map { $0.text }, ["刚才说到哪儿了"])
+                        XCTAssertTrue(manager.isDialogActive)
+                        XCTAssertEqual(finish()?.isHidden, true)
+                        return
+                    }
+                    if scenario == "transportResumeFails" {
+                        SpeechEngine.startResult = MICControlledSDKValue(rawValue: -17)
+                        controller.tapMicrophoneForTesting()
+                        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { terminals == ["voiceSDKStartFailed"] })
+                        XCTAssertTrue(controller.liveLimitSessionOpenForTesting)
+                        XCTAssertEqual(captureIndex, 1)
+                        XCTAssertTrue(capture.acceptsTurns)
+                    }
+                    if scenario == "transportInactivity" {
+                        controller.fireLiveInactivityForTesting()
+                    } else {
+                        let button = try XCTUnwrap(finish())
+                        XCTAssertFalse(button.isHidden)
+                        button.sendActions(for: .touchUpInside)
+                        button.sendActions(for: .touchUpInside)
+                    }
+                    XCTAssertFalse(controller.liveLimitSessionOpenForTesting)
+                    XCTAssertFalse(capture.acceptsTurns)
+                    XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { persisted() })
+                    XCTAssertEqual(try farewellOutbox.load(for: lease, productSessionID: session)?.ownerTurnCount, 1)
+                    XCTAssertEqual(captureIndex, 1)
+                    return
+                }
                 if isBarge {
                     XCTAssertTrue(manager.isRetrievalFirstLive)
                     let spy = MICIngressDelegateSpy()
@@ -3723,9 +4556,131 @@ final class OwnerTruthContractsTests: XCTestCase {
                     engine.emit(SEEventTTSSentenceStart, data: greeting)
                     engine.emit(SEEventTTSEnded, data: greeting)
                     flush()
+                    let cancel = try XCTUnwrap(manager.liveTransportControl())
                     let first = try speak(1)
+                    XCTAssertFalse(cancel(.cancel), "TTS submitted but not yet audible")
+                    XCTAssertEqual(engine.count(SEDirectiveStopEngine), 0)
                     let voice = Data(repeating: 17, count: 960)
                     let quiet = Data(repeating: 0, count: 9600)
+                    if scenario.hasPrefix("personalBargePCM") {
+                        let rest = Data(repeating: 29, count: 960)
+                        let tail = Data(repeating: 43, count: 480)
+                        let noDecoder = scenario == "personalBargePCMNoDecoder"
+                        let emptyDecoder = scenario == "personalBargePCMEmptyDecoder"
+                        func finishedCount() -> Int {
+                            spy.playback.filter { $0 == .audioFinished(replyID: "r1") }.count
+                        }
+                        if scenario == "personalBargePCMOtherStreamBeforeEnd" {
+                            engine.emit(SEPlayerStartPlayAudio)
+                            engine.emit(SEDecoderAudioData, data: voice)
+                            engine.emit(SEPlayerAudioData, data: voice)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0)
+                            XCTAssertTrue(manager.isAISpeaking)
+                            let foreign = Data(#"{"question_id":"tts-foreign","reply_id":"r-foreign","tts_type":"chat_tts_text","text":"串音"}"#.utf8)
+                            engine.emit(SEEventTTSSentenceStart, data: foreign)
+                            engine.emit(SEDecoderAudioData, data: tail)
+                            engine.emit(SEEventTTSEnded, data: first)
+                            engine.emit(SEPlayerAudioData, data: tail)
+                            engine.emit(SEPlayerAudioData, data: quiet)
+                            engine.emit(SEPlayerFinishPlayAudio)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Foreign stream before synthesis end must not certify completion")
+                            XCTAssertTrue(manager.isAISpeaking)
+                            return
+                        }
+                        if scenario == "personalBargePCMLateTail" {
+                            // 34,785 + 212,875 + 11,969 + 1,892 = 261,521 samples.
+                            let playedInitial = Data(repeating: 17, count: 34_785 * 2)
+                            let remainingInitial = Data(repeating: 29, count: 212_875 * 2)
+                            let lateTail1 = Data(repeating: 43, count: 11_969 * 2)
+                            let lateTail2 = Data(repeating: 59, count: 1_892 * 2)
+                            engine.emit(SEPlayerStartPlayAudio)
+                            engine.emit(SEDecoderAudioData, data: playedInitial + remainingInitial)
+                            engine.emit(SEPlayerAudioData, data: playedInitial)
+                            engine.emit(SEEventTTSEnded, data: first)
+                            engine.emit(SEDecoderAudioData, data: lateTail1)
+                            engine.emit(SEDecoderAudioData, data: lateTail2)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Late decoder tails after 3011 keep the in-flight reply open")
+                            XCTAssertTrue(manager.isAISpeaking)
+                            engine.emit(SEPlayerAudioData, data: remainingInitial)
+                            engine.emit(SEPlayerAudioData, data: lateTail1)
+                            engine.emit(SEPlayerAudioData, data: lateTail2)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Matching samples still require 4800 trailing silent samples")
+                            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 9598))
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "4799 silent samples do not meet the 4800-sample gate")
+                            engine.emit(SEPlayerFinishPlayAudio)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Player finish must not bypass PCM proof")
+                            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 2))
+                            flush()
+                            XCTAssertEqual(finishedCount(), 1, "Full 261521-sample playback plus 4800 silent samples completes once")
+                            XCTAssertFalse(manager.isAISpeaking)
+                            engine.emit(SEPlayerFinishPlayAudio)
+                            engine.emit(SEPlayerAudioData, data: quiet)
+                            engine.emit(SEEventTTSEnded, data: first)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 1, "Completion must be emitted exactly once")
+                            return
+                        }
+                        engine.emit(SEPlayerStartPlayAudio)
+                        if !noDecoder {
+                            engine.emit(SEDecoderAudioData, data: emptyDecoder ? Data() : voice + rest)
+                        }
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0, "Synthesis end is not playback completion")
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        flush()
+                        if noDecoder {
+                            XCTAssertEqual(finishedCount(), 1, "Keep the SDK player-only compatibility path")
+                            XCTAssertFalse(manager.isAISpeaking)
+                        } else {
+                            XCTAssertEqual(finishedCount(), 0, "Player finish cannot replace observed decoder PCM proof")
+                            XCTAssertTrue(manager.isAISpeaking, "Outstanding PCM must keep the current reply alive")
+                            // The same answer's decoder tail arrives after player finish.
+                            // It must still extend the in-flight stream, not disappear with a reset.
+                            if !emptyDecoder { engine.emit(SEDecoderAudioData, data: tail) }
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0)
+                            if scenario == "personalBargePCMMissing" || emptyDecoder {
+                                engine.emit(SEPlayerAudioData, data: quiet)
+                                engine.emit(SEPlayerFinishPlayAudio)
+                                flush()
+                                XCTAssertEqual(finishedCount(), 0, "Missing PCM never certifies successful playback")
+                                XCTAssertTrue(manager.isAISpeaking)
+                                return
+                            }
+                            engine.emit(SEPlayerAudioData, data: scenario == "personalBargePCMHash" ? voice : rest)
+                            engine.emit(SEPlayerAudioData, data: tail)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Matching samples still require post-terminal silence")
+                            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 9598))
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "4799 silent samples do not meet the 4800-sample gate")
+                            engine.emit(SEPlayerFinishPlayAudio)
+                            flush()
+                            XCTAssertEqual(finishedCount(), 0, "Repeated player finish must not bypass PCM proof")
+                            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 2))
+                            flush()
+                            XCTAssertEqual(finishedCount(), scenario == "personalBargePCMHash" ? 0 : 1,
+                                "Only matching full PCM and sufficient real player silence can finish")
+                            if scenario == "personalBargePCMHash" { return }
+                            XCTAssertFalse(manager.isAISpeaking)
+                        }
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        engine.emit(SEPlayerAudioData, data: quiet)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 1, "Completion must be emitted exactly once")
+                        XCTAssertEqual(spy.questions.count, 1)
+                        XCTAssertEqual(engine.count(SEDirectiveEventClientInterrupt), 0)
+                        return
+                    }
                     engine.emit(SEDecoderAudioData, data: voice + voice)
                     engine.emit(SEPlayerAudioData, data: quiet)
                     flush()
@@ -3735,6 +4690,8 @@ final class OwnerTruthContractsTests: XCTestCase {
                     if ended { engine.emit(SEEventTTSEnded, data: first) }
                     flush()
                     XCTAssertEqual(spy.playback.contains(.synthesisEnded(replyID: "r1")), ended)
+                    XCTAssertFalse(cancel(.cancel), "Must not preempt the current playback")
+                    XCTAssertEqual(engine.count(SEDirectiveStopEngine), 0)
                     if scenario == "personalBargeExplicit" {
                         XCTAssertTrue(manager.interruptAI())
                         flush()
@@ -47767,11 +48724,17 @@ private final class InterviewNaturalInputClientSpy:
     var recoveryControlHandler: ((String, Int?) throws -> OwnerTruthLiveRecoveryProgress)?
     var recoveryAuthorizationHandler: (() throws -> OwnerTruthLiveRecoveryProgress)?
     var recoveryControls: [(String, Int?)] = []
+    var deferRecoveryControlActions: Set<String> = []
+    var deferredRecoveryControls: [(action: String, finalSequence: Int?, complete: (Result<OwnerTruthLiveRecoveryProgress, Error>) -> Void)] = []
     func controlOwnerTruthLiveRecovery(authority: OwnerTruthInterviewNaturalInputRequestAuthority,
         vaultID: OwnerTruthVaultID, sessionID: OwnerTruthRecordID, generation: Int, action: String,
         finalSequence: Int?, rangeOffset: Int, expectedVersion: Int?,
         completion: @escaping (Result<OwnerTruthLiveRecoveryProgress, Error>) -> Void) {
         recoveryControls.append((action, finalSequence))
+        if deferRecoveryControlActions.contains(action) {
+            deferredRecoveryControls.append((action, finalSequence, completion))
+            return
+        }
         completion(Result { try XCTUnwrap(recoveryControlHandler)(action, finalSequence) })
     }
     func authorizeOwnerTruthLiveRecoveryPublication(accountLease: AccountLease, vaultID: OwnerTruthVaultID,
@@ -51371,5 +52334,1790 @@ extension OwnerTruthContractsTests {
         let later = try localReviewWrite(store: store, lease: lease, product: product, text: "同场另外录音", ordinal: 2, canonical: "owner-q2")
         XCTAssertEqual(later.lastClientSequenceNumber, 2)
         XCTAssertFalse(store.localRecognitionReview(for: lease, material: material).canSave, "mixed mode needs specific proof")
+    }
+}
+
+extension OwnerTruthContractsTests {
+    func testFieldExact105571LateDecoderTailsDrainAfter4800ConsecutiveSilence() {
+        let generation = UUID()
+        let replyID = "field-exact-r1"
+        let playedAtEnd = Data(repeating: 17, count: 16_426 * 2)
+        let remainingInitial = Data(repeating: 29, count: 89_145 * 2)
+        let lateTail1 = Data(repeating: 43, count: 11_910 * 2)
+        let lateTail2 = Data(repeating: 59, count: 1_901 * 2)
+        XCTAssertEqual((playedAtEnd.count + remainingInitial.count) / 2, 105_571)
+        XCTAssertEqual(105_571 + lateTail1.count / 2 + lateTail2.count / 2, 119_382)
+
+        var verifier = DialogProviderPCMDrainVerifier()
+        verifier.decodedDelegated(playedAtEnd + remainingInitial, replyID: replyID, generation: generation)
+        XCTAssertEqual(verifier.decodedSamples, 105_571)
+        XCTAssertFalse(verifier.played(playedAtEnd, replyID: replyID, generation: generation))
+        XCTAssertEqual(verifier.playedSamples, 16_426)
+
+        verifier.synthesized(replyID: replyID, generation: generation)
+        XCTAssertTrue(verifier.synthesisEnded)
+        XCTAssertEqual(verifier.silentPlayerSamples, 0)
+
+        verifier.decodedDelegated(lateTail1, replyID: replyID, generation: generation)
+        XCTAssertFalse(verifier.invalid)
+        XCTAssertEqual(verifier.decodedSamples, 117_481)
+
+        verifier.decodedDelegated(lateTail2, replyID: replyID, generation: generation)
+        XCTAssertFalse(verifier.invalid)
+        XCTAssertEqual(verifier.decodedSamples, 119_382)
+
+        XCTAssertFalse(verifier.played(remainingInitial, replyID: replyID, generation: generation))
+        XCTAssertFalse(verifier.played(lateTail1, replyID: replyID, generation: generation))
+        XCTAssertFalse(verifier.played(lateTail2, replyID: replyID, generation: generation))
+        XCTAssertEqual(verifier.playedSamples, 119_382)
+        XCTAssertEqual(verifier.silentPlayerSamples, 0)
+        XCTAssertFalse(verifier.didDrain)
+
+        XCTAssertFalse(verifier.played(Data(repeating: 0, count: 9_598), replyID: replyID, generation: generation))
+        XCTAssertEqual(verifier.silentPlayerSamples, 4_799)
+        XCTAssertFalse(verifier.didDrain)
+
+        XCTAssertTrue(verifier.played(Data(repeating: 0, count: 2), replyID: replyID, generation: generation))
+        XCTAssertEqual(verifier.silentPlayerSamples, 4_800)
+        XCTAssertTrue(verifier.didDrain)
+        XCTAssertFalse(verifier.invalid)
+        XCTAssertFalse(verifier.played(Data(repeating: 0, count: 9_600), replyID: replyID, generation: generation))
+    }
+
+    func testPlayedSilenceMustBeConsecutiveAndAfterSynthesisEnd() {
+        let generation = UUID()
+        let fullSilence = Data(repeating: 0, count: 9_600)
+        let halfSilence = Data(repeating: 0, count: 4_800)
+        let almostSilence = Data(repeating: 0, count: 9_598)
+        let oneZero = Data(repeating: 0, count: 2)
+        let voice = Data([1, 0, 2, 0])
+        let first = Data([1, 0])
+        let second = Data([2, 0])
+        let tail = Data([3, 0])
+
+        // Silence before 3011 never counts toward post-terminal drain.
+        var preTerminal = DialogProviderPCMDrainVerifier()
+        preTerminal.decodedDelegated(voice, replyID: "pre", generation: generation)
+        XCTAssertFalse(preTerminal.played(voice, replyID: "pre", generation: generation))
+        XCTAssertFalse(preTerminal.played(fullSilence, replyID: "pre", generation: generation))
+        XCTAssertEqual(preTerminal.silentPlayerSamples, 0)
+        preTerminal.synthesized(replyID: "pre", generation: generation)
+        XCTAssertEqual(preTerminal.silentPlayerSamples, 0)
+        XCTAssertFalse(preTerminal.played(almostSilence, replyID: "pre", generation: generation))
+        XCTAssertEqual(preTerminal.silentPlayerSamples, 4_799)
+        XCTAssertTrue(preTerminal.played(oneZero, replyID: "pre", generation: generation))
+
+        // Silence during underrun (played < decoded) resets once audio resumes.
+        var underrun = DialogProviderPCMDrainVerifier()
+        underrun.decodedDelegated(voice, replyID: "underrun", generation: generation)
+        XCTAssertFalse(underrun.played(first, replyID: "underrun", generation: generation))
+        underrun.synthesized(replyID: "underrun", generation: generation)
+        XCTAssertFalse(underrun.played(fullSilence, replyID: "underrun", generation: generation))
+        XCTAssertEqual(underrun.silentPlayerSamples, 4_800)
+        XCTAssertFalse(underrun.played(second, replyID: "underrun", generation: generation))
+        XCTAssertEqual(underrun.silentPlayerSamples, 0)
+        XCTAssertFalse(underrun.played(almostSilence, replyID: "underrun", generation: generation))
+        XCTAssertTrue(underrun.played(oneZero, replyID: "underrun", generation: generation))
+
+        // Late nonzero decoder tail resets accumulated player silence.
+        var lateTail = DialogProviderPCMDrainVerifier()
+        lateTail.decodedDelegated(voice, replyID: "tail", generation: generation)
+        XCTAssertFalse(lateTail.played(first, replyID: "tail", generation: generation))
+        lateTail.synthesized(replyID: "tail", generation: generation)
+        XCTAssertFalse(lateTail.played(halfSilence, replyID: "tail", generation: generation))
+        XCTAssertEqual(lateTail.silentPlayerSamples, 2_400)
+        lateTail.decodedDelegated(tail, replyID: "tail", generation: generation)
+        XCTAssertEqual(lateTail.silentPlayerSamples, 0)
+        XCTAssertFalse(lateTail.played(second + tail, replyID: "tail", generation: generation))
+        XCTAssertFalse(lateTail.played(almostSilence, replyID: "tail", generation: generation))
+        XCTAssertTrue(lateTail.played(oneZero, replyID: "tail", generation: generation))
+
+        // A nonzero sample or mixed packet breaks consecutive silence.
+        var broken = DialogProviderPCMDrainVerifier()
+        broken.decodedDelegated(voice, replyID: "broken", generation: generation)
+        XCTAssertFalse(broken.played(voice, replyID: "broken", generation: generation))
+        broken.synthesized(replyID: "broken", generation: generation)
+        XCTAssertFalse(broken.played(halfSilence, replyID: "broken", generation: generation))
+        XCTAssertEqual(broken.silentPlayerSamples, 2_400)
+        XCTAssertFalse(broken.played(first + fullSilence, replyID: "broken", generation: generation))
+        XCTAssertEqual(broken.silentPlayerSamples, 0)
+        XCTAssertFalse(broken.played(halfSilence, replyID: "broken", generation: generation))
+        XCTAssertEqual(broken.silentPlayerSamples, 2_400)
+        XCTAssertFalse(broken.didDrain)
+
+        // Decoder-only zero padding does not break real player silence.
+        var decoderZero = DialogProviderPCMDrainVerifier()
+        decoderZero.decodedDelegated(voice, replyID: "dz", generation: generation)
+        XCTAssertFalse(decoderZero.played(voice, replyID: "dz", generation: generation))
+        decoderZero.synthesized(replyID: "dz", generation: generation)
+        XCTAssertFalse(decoderZero.played(halfSilence, replyID: "dz", generation: generation))
+        decoderZero.decodedDelegated(fullSilence, replyID: "dz", generation: generation)
+        XCTAssertFalse(decoderZero.invalid)
+        XCTAssertEqual(decoderZero.silentPlayerSamples, 2_400)
+        XCTAssertFalse(decoderZero.played(Data(repeating: 0, count: 4_798), replyID: "dz", generation: generation))
+        XCTAssertTrue(decoderZero.played(oneZero, replyID: "dz", generation: generation))
+    }
+
+    func testForeignSpeechStartWithoutLateDecoderPacketBlocksDrain() {
+        let generation = UUID()
+        let voice = Data([1, 0, 2, 0])
+        let silence = Data(repeating: 0, count: 9_600)
+        let cases: [(name: String, question: String?, reply: String?, beforeEnd: Bool, shouldDrain: Bool)] = [
+            ("foreignQuestionAfterEnd", "q2", "r1", false, false),
+            ("foreignReplyAfterEnd", "q1", "r2", false, false),
+            ("missingIdentityAfterEnd", nil, nil, false, false),
+            ("foreignQuestionBeforeEnd", "q2", "r1", true, false),
+            ("matchingIdentityAfterEnd", "q1", "r1", false, true),
+        ]
+        for testCase in cases {
+            var verifier = DialogProviderPCMDrainVerifier()
+            verifier.decodedDelegated(voice, replyID: "r1", generation: generation)
+            XCTAssertFalse(verifier.played(voice, replyID: "r1", generation: generation), testCase.name)
+            if testCase.beforeEnd {
+                verifier.observeSpeechStart(question: testCase.question, reply: testCase.reply, boundQuestion: "q1", boundReply: "r1")
+            }
+            verifier.synthesized(replyID: "r1", generation: generation)
+            if !testCase.beforeEnd {
+                verifier.observeSpeechStart(question: testCase.question, reply: testCase.reply, boundQuestion: "q1", boundReply: "r1")
+            }
+            XCTAssertEqual(verifier.invalid, !testCase.shouldDrain, testCase.name)
+            XCTAssertEqual(verifier.played(silence, replyID: "r1", generation: generation), testCase.shouldDrain, testCase.name)
+            XCTAssertEqual(verifier.didDrain, testCase.shouldDrain, testCase.name)
+        }
+    }
+
+    #if LIVE_MANAGER_CONTROLLED_SDK
+    @MainActor
+    private func withControlledRetrievalFirstLiveAudioSession(
+        scenario: String,
+        _ body: (DialogEngineManager, SpeechEngine, MICIngressDelegateSpy, Data, () -> Void) throws -> Void
+    ) throws {
+        installLiveReviewTestPolicy()
+        let owner = "audio-drain-\(scenario)-\(UUID().uuidString)"
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: owner)
+        let runtime = AccountLeaseRuntime.shared
+        let previousUser = UserManager.shared.currentUser
+        runtime.updateAuthorityEpoch("audio-drain")
+        runtime.publish(session: accountSession(
+            subjectId: owner,
+            vaultId: "audio-drain-vault",
+            generation: 1,
+            generationID: UUID(),
+            sessionID: auth.sessionId
+        ))
+        UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: owner, nickname: "Synthetic", phone: ""))
+        let lease = try XCTUnwrap(runtime.capture(forSubjectId: owner))
+        let manager = DialogEngineManager.shared
+        manager.destroyEngine()
+        SpeechEngine.resetControlledBoundary()
+        let controller = EchoViewController()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("audio-drain-\(UUID().uuidString)")
+        let outbox = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            controller.cancelVoiceLaunchForTesting()
+            manager.destroyEngine()
+            SpeechEngine.resetControlledBoundary()
+            OwnerTruthReviewReadyHTTPURLProtocol.reset()
+            UserManager.shared.setSyntheticCurrentUserForTesting(previousUser)
+            runtime.publish(session: nil)
+        }
+        let wallClock = Date(timeIntervalSince1970: 1_800_000_000)
+        let gate = FeatureGateService.makeQATestService(
+            accountGeneration: { auth.sessionId },
+            policy: { _, _ in
+                FeatureGatePolicySnapshot(
+                    accessMode: .useCachedPolicy,
+                    policyVersion: "audio-drain-policy",
+                    policyRevision: 7,
+                    emergencyRevision: 0,
+                    expiresAt: wallClock.addingTimeInterval(300),
+                    featureEnabled: true,
+                    releaseVisible: true,
+                    reason: "allowed"
+                )
+            },
+            now: { wallClock }
+        )
+        let client = DreamJourneyBackendClient.makeQATestClient(
+            baseURL: URL(string: "https://owner-truth.qa.invalid")!,
+            session: try makeOwnerTruthHTTPTestSession(),
+            authenticatedSession: { auth },
+            currentUserID: { owner },
+            privateAccessAllowed: { true },
+            featureDecision: { gate.requestServerPolicyManagedDecision(for: $0) },
+            freshFeatureDecision: { gate.freshServerPolicyManagedRequestDecision(for: $0) },
+            accountLeaseRuntime: runtime
+        )
+        let ticket = try micVoiceTicketResponse(ownerID: owner, productSessionID: "audio-drain-\(scenario)")
+        OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
+            XCTAssertEqual(request.url?.path, "/voice/realtime-token")
+            loader.respond(statusCode: 200, body: ticket)
+        }
+        var listening = 0
+        controller.installVoiceLaunchBoundariesForTesting(
+            accountLease: lease,
+            client: client,
+            timeout: 15,
+            clock: { 100 },
+            scheduler: { _, _ in },
+            permission: { $0(true) },
+            configureSDK: nil,
+            startSDK: nil,
+            prepareAudio: nil,
+            capturesMemory: true
+        )
+        controller.setVoiceLaunchCaptureFactoryForTesting { currentLease, _ in
+            EchoLiveMemoryCaptureCoordinator(
+                accountLease: currentLease,
+                client: InterviewNaturalInputClientSpy(),
+                accountLeaseRuntime: runtime,
+                productSessionID: "audio-drain-\(scenario)",
+                liveTurnOutboxStore: outbox,
+                naturalInputPolicyAvailable: { false },
+                candidateReviewPolicyAvailable: { false }
+            )
+        }
+        controller.setVoiceDelegateEventSchedulerForTesting { $0() }
+        controller.onVoiceListeningForTesting { listening += 1 }
+        controller.tapMicrophoneForTesting()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { !SpeechEngine.instances.isEmpty })
+        let engine = try XCTUnwrap(SpeechEngine.instances.last)
+        engine.emit(SEEventSessionStarted)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { listening == 1 && manager.isDialogActive })
+        XCTAssertTrue(manager.isRetrievalFirstLive)
+
+        let spy = MICIngressDelegateSpy()
+        let original = manager.delegate
+        manager.delegate = spy
+        defer { manager.delegate = original; controller.stopVoiceForTesting() }
+
+        let flush: () -> Void = {
+            XCTAssertTrue(self.waitForOwnerTruthHTTPUI(timeout: 2) { manager.controlledCallbackDrainForTesting == 0 })
+        }
+        let greeting = Data(#"{"question_id":"intro","reply_id":"greeting","tts_type":"chat_tts_text"}"#.utf8)
+        engine.emit(SEEventTTSSentenceStart, data: greeting)
+        engine.emit(SEEventTTSEnded, data: greeting)
+        flush()
+
+        let asr = Data(#"{"question_id":"q1","results":[{"text":"问题1","is_interim":false}]}"#.utf8)
+        engine.emit(SEEventASRResponse, data: asr)
+        engine.emit(SEEventASREnded, data: Data("{}".utf8))
+        flush()
+        let question = try XCTUnwrap(spy.questions.last)
+        XCTAssertTrue(manager.claimSealedQuestion(question, playback: false))
+        XCTAssertTrue(manager.submitLiveAnswerText("回答1", question: question, traceID: nil, source: "controlled"))
+        let first = Data(#"{"question_id":"tts1","reply_id":"r1","tts_type":"chat_tts_text","text":"回答1"}"#.utf8)
+        engine.emit(SEEventTTSSentenceStart, data: first)
+        flush()
+        XCTAssertTrue(spy.playback.contains(.providerAccepted(replyID: "r1")))
+        try body(manager, engine, spy, first, flush)
+    }
+
+    @MainActor
+    func testPersonalLiveFieldExact105571LateDecoderTailsEndToEnd() throws {
+        try withControlledRetrievalFirstLiveAudioSession(scenario: "fieldExact105571") { manager, engine, spy, first, flush in
+            let playedAtEnd = Data(repeating: 17, count: 16_426 * 2)
+            let remainingInitial = Data(repeating: 29, count: 89_145 * 2)
+            let lateTail1 = Data(repeating: 43, count: 11_910 * 2)
+            let lateTail2 = Data(repeating: 59, count: 1_901 * 2)
+            func finishedCount() -> Int {
+                spy.playback.filter { $0 == .audioFinished(replyID: "r1") }.count
+            }
+            engine.emit(SEPlayerStartPlayAudio)
+            engine.emit(SEDecoderAudioData, data: playedAtEnd + remainingInitial)
+            engine.emit(SEPlayerAudioData, data: playedAtEnd)
+            engine.emit(SEEventTTSEnded, data: first)
+            engine.emit(SEDecoderAudioData, data: lateTail1)
+            engine.emit(SEDecoderAudioData, data: lateTail2)
+            flush()
+            XCTAssertEqual(finishedCount(), 0)
+            XCTAssertTrue(manager.isAISpeaking)
+
+            engine.emit(SEPlayerAudioData, data: remainingInitial)
+            engine.emit(SEPlayerAudioData, data: lateTail1)
+            engine.emit(SEPlayerAudioData, data: lateTail2)
+            flush()
+            XCTAssertEqual(finishedCount(), 0)
+
+            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 9_598))
+            engine.emit(SEPlayerFinishPlayAudio)
+            flush()
+            XCTAssertEqual(finishedCount(), 0)
+            XCTAssertTrue(manager.isAISpeaking)
+
+            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 2))
+            flush()
+            XCTAssertEqual(finishedCount(), 1)
+            XCTAssertFalse(manager.isAISpeaking)
+
+            engine.emit(SEPlayerFinishPlayAudio)
+            engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 9_600))
+            engine.emit(SEEventTTSEnded, data: first)
+            flush()
+            XCTAssertEqual(finishedCount(), 1)
+        }
+    }
+
+    @MainActor
+    func testPersonalLivePlayerFinishBeforeSynthesisEndAndFirstDecoderNeverCompletesEarly() throws {
+        let voice = Data(repeating: 17, count: 960)
+        let quiet = Data(repeating: 0, count: 9_600)
+        let cases = [
+            "finishBefore3011And3100WithAudio",
+            "finishBefore3011And3100ThenFullPCM",
+            "finishAfter3011WithoutAudibleAudio",
+            "playerOnlyAfter3011WithAudibleAudio",
+        ]
+        for name in cases {
+            try XCTContext.runActivity(named: name) { _ in
+                try withControlledRetrievalFirstLiveAudioSession(scenario: name) { manager, engine, spy, first, flush in
+                    func finishedCount() -> Int {
+                        spy.playback.filter { $0 == .audioFinished(replyID: "r1") }.count
+                    }
+                    switch name {
+                    case "finishBefore3011And3100WithAudio":
+                        engine.emit(SEPlayerStartPlayAudio)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        XCTAssertTrue(manager.isAISpeaking)
+                    case "finishBefore3011And3100ThenFullPCM":
+                        engine.emit(SEPlayerStartPlayAudio)
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        XCTAssertTrue(manager.isAISpeaking)
+                        engine.emit(SEDecoderAudioData, data: voice)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 9_598))
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        engine.emit(SEPlayerAudioData, data: Data(repeating: 0, count: 2))
+                        flush()
+                        XCTAssertEqual(finishedCount(), 1)
+                        XCTAssertFalse(manager.isAISpeaking)
+                    case "finishAfter3011WithoutAudibleAudio":
+                        engine.emit(SEPlayerStartPlayAudio)
+                        engine.emit(SEPlayerAudioData, data: quiet)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        XCTAssertTrue(manager.isAISpeaking)
+                    default:
+                        engine.emit(SEPlayerStartPlayAudio)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerFinishPlayAudio)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 1)
+                        XCTAssertFalse(manager.isAISpeaking)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testPersonalLiveForeignSpeechStartWithoutDecoderTailNeverCompletes() throws {
+        let voice = Data(repeating: 17, count: 960)
+        let quiet = Data(repeating: 0, count: 9_600)
+        let foreign = Data(#"{"question_id":"tts-foreign","reply_id":"r-foreign","tts_type":"chat_tts_text","text":"串音"}"#.utf8)
+        let foreignTypeSameID = Data(#"{"question_id":"tts1","reply_id":"r1","tts_type":"default","text":"串音"}"#.utf8)
+        let cases = [
+            "foreignAfter3011WithDecoderNoTail",
+            "foreignBefore3011WithDecoderNoTail",
+            "foreignAfter3011NoDecoder",
+            "foreignTTSTypeSameIDAfter3011",
+        ]
+        for name in cases {
+            try XCTContext.runActivity(named: name) { _ in
+                try withControlledRetrievalFirstLiveAudioSession(scenario: name) { manager, engine, spy, first, flush in
+                    func finishedCount() -> Int {
+                        spy.playback.filter { $0 == .audioFinished(replyID: "r1") }.count
+                    }
+                    engine.emit(SEPlayerStartPlayAudio)
+                    if name != "foreignAfter3011NoDecoder" {
+                        engine.emit(SEDecoderAudioData, data: voice)
+                    }
+                    engine.emit(SEPlayerAudioData, data: voice)
+                    if name == "foreignBefore3011WithDecoderNoTail" {
+                        engine.emit(SEEventTTSSentenceStart, data: foreign)
+                        engine.emit(SEEventTTSEnded, data: first)
+                    } else {
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(
+                            SEEventTTSSentenceStart,
+                            data: name == "foreignTTSTypeSameIDAfter3011" ? foreignTypeSameID : foreign
+                        )
+                    }
+                    if name != "foreignAfter3011NoDecoder" {
+                        engine.emit(SEPlayerAudioData, data: quiet)
+                    }
+                    engine.emit(SEPlayerFinishPlayAudio)
+                    flush()
+                    XCTAssertEqual(finishedCount(), 0, name)
+                    XCTAssertTrue(manager.isAISpeaking, name)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testPersonalLivePre3011AndNonConsecutiveSilenceNeverCompleteEarly() throws {
+        let voice = Data(repeating: 17, count: 960)
+        let rest = Data(repeating: 29, count: 960)
+        let tail = Data(repeating: 43, count: 480)
+        let halfSilence = Data(repeating: 0, count: 4_800)
+        let almostSilence = Data(repeating: 0, count: 9_598)
+        let fullSilence = Data(repeating: 0, count: 9_600)
+        let oneZero = Data(repeating: 0, count: 2)
+
+        for name in ["pre3011Silence", "underrunSilenceReset", "lateDecoderResetsPlayerSilence"] {
+            try XCTContext.runActivity(named: name) { _ in
+                try withControlledRetrievalFirstLiveAudioSession(scenario: name) { manager, engine, spy, first, flush in
+                    func finishedCount() -> Int {
+                        spy.playback.filter { $0 == .audioFinished(replyID: "r1") }.count
+                    }
+                    engine.emit(SEPlayerStartPlayAudio)
+                    switch name {
+                    case "pre3011Silence":
+                        engine.emit(SEDecoderAudioData, data: voice)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEPlayerAudioData, data: fullSilence)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerAudioData, data: almostSilence)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        engine.emit(SEPlayerAudioData, data: oneZero)
+                    case "underrunSilenceReset":
+                        engine.emit(SEDecoderAudioData, data: voice + rest)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerAudioData, data: fullSilence)
+                        engine.emit(SEPlayerAudioData, data: rest)
+                        engine.emit(SEPlayerAudioData, data: almostSilence)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        engine.emit(SEPlayerAudioData, data: oneZero)
+                    default:
+                        engine.emit(SEDecoderAudioData, data: voice + rest)
+                        engine.emit(SEPlayerAudioData, data: voice)
+                        engine.emit(SEEventTTSEnded, data: first)
+                        engine.emit(SEPlayerAudioData, data: halfSilence)
+                        engine.emit(SEDecoderAudioData, data: tail)
+                        engine.emit(SEPlayerAudioData, data: rest + tail)
+                        engine.emit(SEPlayerAudioData, data: almostSilence)
+                        flush()
+                        XCTAssertEqual(finishedCount(), 0)
+                        engine.emit(SEPlayerAudioData, data: oneZero)
+                    }
+                    flush()
+                    XCTAssertEqual(finishedCount(), 1, name)
+                    XCTAssertFalse(manager.isAISpeaking, name)
+                }
+            }
+        }
+    }
+    #endif
+}
+
+extension OwnerTruthContractsTests {
+    @MainActor
+    func testRecoveryCancelledTimerCallbackCannotClearNewTimerOrRunEarly() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recovery-stale-timer-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "recovery-stale-timer"
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var settled = false
+        var final: Int?
+        var version = 1
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, fire: () -> Void)] = []
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            var value: [String: Any] = [
+                "protocol": "live-recovery-v1",
+                "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1,
+                "version": version,
+                "state": final == nil ? "collecting" : "frozen",
+                "continuousSequence": received ? 1 : 0,
+                "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil,
+                "receivedRanges": received ? [[1, 1]] : [],
+                "missingRanges": final != nil && !received ? [[1, 1]] : [],
+                "rangeOffset": 0,
+                "rangePageTruncated": false,
+                "snapshotRevision": 0,
+            ]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = [
+                    "threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100,
+                    "threadVersion": 100,
+                    "authorityEpoch": 0,
+                    "state": "active",
+                    "boundary": "open",
+                    "productSessionId": sessionID,
+                ]
+                value["snapshotRevision"] = 1
+                value["publication"] = [
+                    "snapshotRevision": 1,
+                    "state": settled ? "noChange" : "pending",
+                    "themeCount": 0,
+                ]
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(
+                backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID,
+                expectedGeneration: 1
+            )
+        }
+        client.startHandler = { command in
+            Result {
+                var object: [String: Any] = [
+                    "schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                    "vaultId": vault.rawValue,
+                    "receipt": [
+                        "status": "created",
+                        "threadId": command.threadID.rawValue.uuidString,
+                        "sessionId": command.sessionID.rawValue.uuidString,
+                        "threadVersion": 1,
+                        "sessionVersion": 1,
+                        "state": "active",
+                        "boundary": "open",
+                        "authorityEpoch": 0,
+                    ],
+                ]
+                object["recovery"] = try progressObject()
+                return try OwnerTruthInterviewNaturalInputReceipt(
+                    backendJSONObject: object,
+                    expectedVaultID: vault
+                )
+            }
+        }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(
+            accountLease: lease,
+            client: client,
+            accountLeaseRuntime: runtime,
+            productSessionID: sessionID,
+            liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(
+                rootDirectory: root.appendingPathComponent("diagnostics")
+            ),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                scheduled.append((delay, item, action))
+                return item
+            },
+            naturalInputPolicyAvailable: { true },
+            naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { true }
+        )
+
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let appendCommand = try XCTUnwrap(client.appendCommand)
+        client.completeDeferredAppend(.success(
+            try interviewNaturalInputReceipt(vaultID: vault, append: appendCommand)
+        ))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: sessionID))?.pendingTurns.isEmpty == true
+                && scheduled.contains { $0.delay == 0 && !$0.item.isCancelled }
+        })
+        let cancelledInitialTimer = try XCTUnwrap(scheduled.first { $0.delay == 0 })
+
+        received = true
+        coordinator.finish()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            cancelledInitialTimer.item.isCancelled
+                && (try? store.load(for: lease, productSessionID: sessionID))?
+                    .closeRequestedLastClientSequenceNumber == 1
+                && scheduled.contains { $0.delay == 0 && !$0.item.isCancelled }
+        })
+        let closeTimerIndex = try XCTUnwrap(
+            scheduled.lastIndex { $0.delay == 0 && !$0.item.isCancelled }
+        )
+        let closeTimer = scheduled.remove(at: closeTimerIndex)
+        closeTimer.fire()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            final == 1
+                && client.recoveryControls.count == 1
+                && scheduled.contains { $0.delay > 0 && $0.delay <= 5 && !$0.item.isCancelled }
+        })
+        XCTAssertEqual(scheduled.filter { !$0.item.isCancelled && $0.delay <= 5 }.count, 1)
+        let activeStatusTimerIndex = try XCTUnwrap(
+            scheduled.lastIndex { $0.delay > 0 && $0.delay <= 5 && !$0.item.isCancelled }
+        )
+        let activeStatusTimer = scheduled.remove(at: activeStatusTimerIndex)
+        XCTAssertEqual(activeStatusTimer.delay, 1)
+
+        // Deliver the already-cancelled initial timer callback after close scheduled the 1s poll.
+        cancelledInitialTimer.fire()
+        let ranEarly = waitForOwnerTruthHTTPUI(timeout: 0.25) {
+            client.recoveryControls.count > 1
+        }
+        XCTAssertFalse(ranEarly, "Cancelled recovery pulse must not run early or clear the active timer")
+        XCTAssertEqual(client.recoveryControls.map(\.0), ["close"])
+
+        settled = true
+        activeStatusTimer.fire()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .empty })
+        XCTAssertEqual(client.recoveryControls.map(\.0), ["close", "status"])
+        XCTAssertFalse(scheduled.contains { !$0.item.isCancelled && $0.delay <= 5 })
+        XCTAssertTrue(client.endCommands.isEmpty)
+        XCTAssertTrue(client.admissionCommands.isEmpty)
+    }
+
+    @MainActor
+    func testRecoveryStaleCandidateReviewPolicyRefreshCannotSendControlAfterTimeout() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recovery-stale-auth-refresh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "recovery-stale-auth-refresh"
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var final: Int?
+        var version = 1
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem, fire: () -> Void)] = []
+        var pendingPolicyRefreshes: [(Bool) -> Void] = []
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            var value: [String: Any] = [
+                "protocol": "live-recovery-v1",
+                "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1,
+                "version": version,
+                "state": final == nil ? "collecting" : "frozen",
+                "continuousSequence": received ? 1 : 0,
+                "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil,
+                "receivedRanges": received ? [[1, 1]] : [],
+                "missingRanges": final != nil && !received ? [[1, 1]] : [],
+                "rangeOffset": 0,
+                "rangePageTruncated": false,
+                "snapshotRevision": 0,
+            ]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = [
+                    "threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100,
+                    "threadVersion": 100,
+                    "authorityEpoch": 0,
+                    "state": "active",
+                    "boundary": "open",
+                    "productSessionId": sessionID,
+                ]
+                value["snapshotRevision"] = 1
+                value["publication"] = [
+                    "snapshotRevision": 1,
+                    "state": "noChange",
+                    "themeCount": 0,
+                ]
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(
+                backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID,
+                expectedGeneration: 1
+            )
+        }
+        client.startHandler = { command in
+            Result {
+                var object: [String: Any] = [
+                    "schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                    "vaultId": vault.rawValue,
+                    "receipt": [
+                        "status": "created",
+                        "threadId": command.threadID.rawValue.uuidString,
+                        "sessionId": command.sessionID.rawValue.uuidString,
+                        "threadVersion": 1,
+                        "sessionVersion": 1,
+                        "state": "active",
+                        "boundary": "open",
+                        "authorityEpoch": 0,
+                    ],
+                ]
+                object["recovery"] = try progressObject()
+                return try OwnerTruthInterviewNaturalInputReceipt(
+                    backendJSONObject: object,
+                    expectedVaultID: vault
+                )
+            }
+        }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(
+            accountLease: lease,
+            client: client,
+            accountLeaseRuntime: runtime,
+            productSessionID: sessionID,
+            liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(
+                rootDirectory: root.appendingPathComponent("diagnostics")
+            ),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                scheduled.append((delay, item, action))
+                return item
+            },
+            naturalInputPolicyAvailable: { true },
+            naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { false },
+            candidateReviewPolicyRefresh: { completion in
+                pendingPolicyRefreshes.append(completion)
+            }
+        )
+
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let appendCommand = try XCTUnwrap(client.appendCommand)
+        client.completeDeferredAppend(.success(
+            try interviewNaturalInputReceipt(vaultID: vault, append: appendCommand)
+        ))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: sessionID))?.pendingTurns.isEmpty == true
+        })
+
+        coordinator.finish()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: sessionID))?
+                .closeRequestedLastClientSequenceNumber == 1
+                && scheduled.contains { $0.delay == 0 && !$0.item.isCancelled }
+        })
+        let closeTimer = try XCTUnwrap(scheduled.last { $0.delay == 0 && !$0.item.isCancelled })
+        received = true
+        closeTimer.fire()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            pendingPolicyRefreshes.count == 1
+                && scheduled.contains { $0.delay == 15 && !$0.item.isCancelled }
+        })
+        let staleRefresh = try XCTUnwrap(pendingPolicyRefreshes.first)
+        pendingPolicyRefreshes.removeFirst()
+        let timeoutTimer = try XCTUnwrap(scheduled.last { $0.delay == 15 && !$0.item.isCancelled })
+        XCTAssertTrue(client.recoveryControls.isEmpty)
+
+        // Expire the first recovery operation before the stale policy refresh returns false.
+        timeoutTimer.fire()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            scheduled.contains { $0.delay == 5 && !$0.item.isCancelled }
+        })
+        let retryTimer = try XCTUnwrap(scheduled.last { $0.delay == 5 && !$0.item.isCancelled })
+
+        staleRefresh(false)
+        let sentStaleControl = waitForOwnerTruthHTTPUI(timeout: 0.25) {
+            !client.recoveryControls.isEmpty
+        }
+        XCTAssertFalse(
+            sentStaleControl,
+            "Stale candidateReviewPolicyRefresh callback must not send control after timeout"
+        )
+        XCTAssertTrue(client.recoveryControls.isEmpty)
+
+        // The successor retry still completes the close normally.
+        retryTimer.fire()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            pendingPolicyRefreshes.count == 1
+        })
+        let retryRefresh = try XCTUnwrap(pendingPolicyRefreshes.first)
+        pendingPolicyRefreshes.removeFirst()
+        retryRefresh(true)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .empty })
+        XCTAssertEqual(client.recoveryControls.map(\.0), ["close"])
+    }
+
+    @MainActor
+    func testRecoveryRestoreSettledClosingSnapshotDoesNotScheduleOrHeartbeat() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recovery-settled-restore-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "recovery-settled-restore"
+        let threadID = OwnerTruthRecordID(rawValue: UUID())
+        let interviewSessionID = OwnerTruthRecordID(rawValue: UUID())
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let start = try OwnerTruthInterviewNaturalInputStartCommand(
+            commandID: "settled-start",
+            threadID: threadID,
+            sessionID: interviewSessionID,
+            entryMode: .live,
+            productSessionID: sessionID,
+            recoveryProtocol: "live-recovery-v1"
+        )
+        try store.prepareStart(start, for: lease, productSessionID: sessionID)
+        try store.markStartDispatchState(.mayExpose, command: start, for: lease, productSessionID: sessionID)
+        try store.markStartDispatchState(.committed, command: start, for: lease, productSessionID: sessionID)
+        try store.acceptRecoveryProtocol("live-recovery-v1", sessionID: interviewSessionID, for: lease, productSessionID: sessionID)
+        let enqueued = try store.enqueue(role: .owner, text: "已收尾的合成对话。", for: lease, productSessionID: sessionID)
+        let delivery = try XCTUnwrap(enqueued.pendingTurns.first)
+        _ = try store.acknowledge(messageID: delivery.messageID, for: lease, productSessionID: sessionID)
+        _ = try store.requestClose(acceptedHandoffs: [], for: lease, productSessionID: sessionID)
+        _ = try store.markClosing(lastClientSequenceNumber: 1, for: lease, productSessionID: sessionID)
+        let progressObject: [String: Any] = [
+            "protocol": "live-recovery-v1",
+            "sessionId": interviewSessionID.rawValue.uuidString,
+            "generation": 1,
+            "version": 2,
+            "state": "frozen",
+            "continuousSequence": 1,
+            "highestSeenSequence": 1,
+            "endPositionKnown": true,
+            "finalSequence": 1,
+            "receivedRanges": [[1, 1]],
+            "missingRanges": [],
+            "rangeOffset": 0,
+            "rangePageTruncated": false,
+            "snapshotRevision": 1,
+            "sessionBinding": [
+                "threadId": threadID.rawValue.uuidString,
+                "sessionVersion": 100,
+                "threadVersion": 100,
+                "authorityEpoch": 0,
+                "state": "active",
+                "boundary": "open",
+                "productSessionId": sessionID,
+            ],
+            "publication": [
+                "snapshotRevision": 1,
+                "state": "noChange",
+                "themeCount": 0,
+            ],
+        ]
+        let progress = try OwnerTruthLiveRecoveryProgress(
+            backendJSONObject: progressObject,
+            expectedSessionID: interviewSessionID,
+            expectedGeneration: 1
+        )
+        try store.saveRecoveryProgress(progress, for: lease, productSessionID: sessionID)
+
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        client.scopedCurrentSessionHandler = { vaultID, _ in
+            Result { try self.emptyInterviewNaturalInputCurrentSession(vaultID: vaultID) }
+        }
+        var scheduled: [(delay: TimeInterval, item: DispatchWorkItem)] = []
+        let rebuilt = EchoLiveMemoryCaptureCoordinator(
+            accountLease: lease,
+            client: client,
+            accountLeaseRuntime: runtime,
+            productSessionID: sessionID,
+            liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(
+                rootDirectory: root.appendingPathComponent("diagnostics")
+            ),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                let item = DispatchWorkItem(block: action)
+                scheduled.append((delay, item))
+                return item
+            },
+            naturalInputPolicyAvailable: { true },
+            naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { true }
+        )
+        XCTAssertNotNil(rebuilt)
+        XCTAssertTrue(scheduled.isEmpty, "Settled closing snapshot must not schedule a recovery pulse during restore")
+        XCTAssertTrue(client.recoveryControls.isEmpty)
+        let drained = expectation(description: "drain restore async work")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        XCTAssertTrue(scheduled.isEmpty, "Settled closing snapshot must not schedule a recovery pulse after restore")
+        XCTAssertTrue(client.recoveryControls.isEmpty)
+    }
+}
+
+extension OwnerTruthContractsTests {
+    @MainActor
+    func testRecoveryHeartbeatCompletingAfterFinishDispatchesCloseWithoutFallbackWait() throws {
+        try verifyDeferredHeartbeatAfterFinish(outcome: .completeSuccess, expectImmediateClose: true)
+    }
+
+    @MainActor
+    func testRecoveryHeartbeatFailureAfterFinishKeepsOriginalFallbackInterval() throws {
+        try verifyDeferredHeartbeatAfterFinish(
+            outcome: .failure(NSError(domain: "OwnerTruthContractsTests", code: -1001)),
+            expectImmediateClose: false
+        )
+    }
+
+    @MainActor
+    func testRecoveryIncompleteHeartbeatCompletingAfterFinishKeepsOriginalFallbackInterval() throws {
+        try verifyDeferredHeartbeatAfterFinish(outcome: .incompleteSuccess, expectImmediateClose: false)
+    }
+
+    private enum DeferredHeartbeatOutcome {
+        case completeSuccess
+        case incompleteSuccess
+        case failure(Error)
+    }
+
+    @MainActor
+    private func verifyDeferredHeartbeatAfterFinish(
+        outcome: DeferredHeartbeatOutcome,
+        expectImmediateClose: Bool
+    ) throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-busy-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let client = InterviewNaturalInputClientSpy()
+        client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
+        var received = false
+        var settled = false
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
+        var recordingShortDelays = false
+        var shortDelaysBeforeClose: [TimeInterval] = []
+        var final: Int?
+        var version = 1
+        func progressObject() throws -> [String: Any] {
+            let start = try XCTUnwrap(client.startCommand)
+            var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : "repairing",
+                "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
+                "endPositionKnown": final != nil, "receivedRanges": received ? [[1,1]] : [],
+                "missingRanges": final != nil && !received ? [[1,1]] : [], "rangeOffset": 0,
+                "rangePageTruncated": false, "snapshotRevision": 0]
+            if let final { value["finalSequence"] = final }
+            if received {
+                value["sessionBinding"] = ["threadId": start.threadID.rawValue.uuidString,
+                    "sessionVersion": 100, "threadVersion": 100, "authorityEpoch": 0,
+                    "state": "active", "boundary": "open", "productSessionId": "recovery-controller"]
+                if final != nil {
+                    value["snapshotRevision"] = 1
+                    let publication: [String: Any] = ["snapshotRevision": 1, "state": settled ? "published" : "pending", "themeCount": settled ? 1 : 0]
+                    value["publication"] = publication
+                }
+            }
+            return value
+        }
+        func progress() throws -> OwnerTruthLiveRecoveryProgress {
+            try OwnerTruthLiveRecoveryProgress(backendJSONObject: progressObject(),
+                expectedSessionID: XCTUnwrap(client.startCommand).sessionID, expectedGeneration: 1)
+        }
+        func pendingIndex() -> Int? {
+            timers.lastIndex { !$0.1.isCancelled && $0.0 <= 5 }
+        }
+        client.startHandler = { command in Result {
+            var object: [String: Any] = ["schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
+                "vaultId": vault.rawValue, "receipt": ["status": "created", "threadId": command.threadID.rawValue.uuidString,
+                    "sessionId": command.sessionID.rawValue.uuidString, "threadVersion": 1, "sessionVersion": 1,
+                    "state": "active", "boundary": "open", "authorityEpoch": 0]]
+            object["recovery"] = try progressObject()
+            return try OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: object, expectedVaultID: vault)
+        } }
+        client.recoveryAuthorizationHandler = { try progress() }
+        client.recoveryControlHandler = { action, sequence in
+            if action == "close", let sequence { final = sequence }
+            version += 1
+            return try progress()
+        }
+        client.deferAppend = true
+        let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, productSessionID: "recovery-controller", liveTurnOutboxStore: store,
+            criticalDiagnosticsStore: NativeLiveDiagnosticsRingStore(rootDirectory: root.appendingPathComponent("diagnostics")),
+            recoveryEnabled: true,
+            deliveryObservationSchedule: { delay, action in
+                if recordingShortDelays && final == nil && delay <= 5 {
+                    shortDelaysBeforeClose.append(delay)
+                }
+                let item = DispatchWorkItem(block: action)
+                if delay == 0 { DispatchQueue.main.async(execute: item) }
+                else { timers.append((delay, item)) }
+                return item
+            }, naturalInputPolicyAvailable: { true }, naturalInputPolicyRefresh: { $0(true) },
+            candidateReviewPolicyAvailable: { true })
+        coordinator.appendOwnerTurn("我去年在杭州读书。")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { client.appendCommand != nil })
+        let command = try XCTUnwrap(client.appendCommand)
+        client.completeDeferredAppend(.success(try interviewNaturalInputReceipt(vaultID: vault, append: command)))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            (try? store.load(for: lease, productSessionID: "recovery-controller"))?.pendingTurns.isEmpty == true
+        })
+
+        // Hold the next formal heartbeat in flight before finish().
+        client.deferRecoveryControlActions.insert("heartbeat")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            if !client.deferredRecoveryControls.isEmpty { return true }
+            if let index = timers.lastIndex(where: { !$0.1.isCancelled && $0.0 == 20 }) {
+                let timer = timers.remove(at: index)
+                timer.1.perform()
+            }
+            return !client.deferredRecoveryControls.isEmpty
+        })
+        XCTAssertEqual(client.deferredRecoveryControls.count, 1)
+        let deferredHeartbeat = try XCTUnwrap(client.deferredRecoveryControls.first)
+        client.deferredRecoveryControls.removeFirst()
+        XCTAssertEqual(deferredHeartbeat.action, "heartbeat")
+        XCTAssertNil(deferredHeartbeat.finalSequence)
+
+        // Finish while the formal heartbeat is still in flight and confirm local persistence completes.
+        coordinator.finish()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            guard coordinator.state == .saving,
+                  let snapshot = try? store.load(for: lease, productSessionID: "recovery-controller") else {
+                return false
+            }
+            return snapshot.closeRequestedLastClientSequenceNumber == 1
+                && snapshot.isClosing
+                && snapshot.pendingTurns.isEmpty
+        })
+        XCTAssertFalse(client.recoveryControls.contains { $0.0 == "close" })
+        XCTAssertTrue(client.deferredRecoveryControls.isEmpty)
+        XCTAssertNil(pendingIndex())
+
+        // Release the held heartbeat and verify scheduling before and after close.
+        recordingShortDelays = true
+        switch outcome {
+        case .completeSuccess:
+            received = true
+            version += 1
+            let heartbeatProgress = try progress()
+            XCTAssertEqual(heartbeatProgress.state, .collecting)
+            XCTAssertNil(heartbeatProgress.publication)
+            XCTAssertEqual(heartbeatProgress.continuousSequence, 1)
+            XCTAssertEqual(heartbeatProgress.highestSeenSequence, 1)
+            deferredHeartbeat.complete(.success(heartbeatProgress))
+        case .incompleteSuccess:
+            received = false
+            version += 1
+            deferredHeartbeat.complete(.success(try progress()))
+        case .failure(let error):
+            deferredHeartbeat.complete(.failure(error))
+        }
+
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+            final != nil || pendingIndex() != nil
+        })
+        recordingShortDelays = false
+
+        if expectImmediateClose {
+            XCTAssertEqual(final, 1)
+            XCTAssertEqual(shortDelaysBeforeClose, [0])
+        } else {
+            XCTAssertNil(final)
+            XCTAssertEqual(shortDelaysBeforeClose, [5])
+            XCTAssertFalse(client.recoveryControls.contains { $0.0 == "close" })
+            let fallbackTimer = timers.remove(at: try XCTUnwrap(pendingIndex()))
+            XCTAssertEqual(fallbackTimer.0, 5)
+            received = true
+            fallbackTimer.1.perform()
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { final == 1 })
+        }
+
+        let expected: [TimeInterval] = [1, 2, 2, 5]
+        for (step, delay) in expected.enumerated() {
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) {
+                final != nil && pendingIndex() != nil
+            })
+            let timer = timers.remove(at: try XCTUnwrap(pendingIndex()))
+            XCTAssertEqual(timer.0, delay)
+            XCTAssertEqual(client.recoveryControls.filter { $0.0 == "close" }.count, 1)
+            received = true
+            settled = step == expected.count - 1
+            timer.1.perform()
+        }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 4) { coordinator.state == .pendingReview })
+        let controls = client.recoveryControls.drop { $0.0 != "close" }.map { $0.0 }
+        XCTAssertEqual(controls, ["close"] + Array(repeating: "status", count: expected.count))
+        XCTAssertFalse(timers.contains { !$0.1.isCancelled && $0.0 <= 5 })
+        XCTAssertTrue(client.endCommands.isEmpty)
+        XCTAssertTrue(client.admissionCommands.isEmpty)
+    }
+}
+
+extension OwnerTruthContractsTests {
+    func testPCMDrainVerifierReplaysCurrentSessionAllThreeTurns() {
+        // Original device counts from timing.json (3011/3100/3018 ordinals & played counts).
+        // timing.json stores counts and timestamps only, not raw PCM; sample bytes below
+        // are synthesized solely to verify length and digest checks.
+        struct TurnFixture {
+            let replyID: String
+            let initial: Int
+            let playedAt3011: Int
+            let tailDeltas: [Int]
+            let expectedPlayed: Int
+        }
+
+        let gen = UUID()
+        let turns: [TurnFixture] = [
+            // Turn 1: ord 1755/1756/1757/2046; decoded 57510 -> 68948 -> 71297, played@3011 = 6902
+            TurnFixture(replyID: "now-turn-1", initial: 57_510, playedAt3011: 6_902, tailDeltas: [11_438, 2_349], expectedPlayed: 71_297),
+            // Turn 2: ord 3619/3620/3621/3983; decoded 80677 -> 93092 -> 94996, played@3011 = 13260
+            TurnFixture(replyID: "now-turn-2", initial: 80_677, playedAt3011: 13_260, tailDeltas: [12_415, 1_904], expectedPlayed: 94_996),
+            // Turn 3: ord 5422/5536; decoded 23273 (no tail), played@3011 = 934
+            TurnFixture(replyID: "now-turn-3", initial: 23_273, playedAt3011: 934, tailDeltas: [], expectedPlayed: 23_273),
+        ]
+
+        var v = DialogProviderPCMDrainVerifier()
+        let silence = DialogProviderPCMDrainVerifier.requiredSilentSamples
+        for turn in turns {
+            v.reset()
+            let initial = Self.makePCMDrainAudible(count: turn.initial)
+            var full = initial
+            var cursor = turn.initial
+            let tails = turn.tailDeltas.map { delta -> Data in
+                let packet = Self.makePCMDrainAudible(count: delta, startIndex: cursor)
+                full.append(packet)
+                cursor += delta
+                return packet
+            }
+            XCTAssertEqual(cursor, turn.expectedPlayed)
+
+            v.decodedDelegated(initial, replyID: turn.replyID, generation: gen)
+            XCTAssertFalse(v.played(full.subdata(in: 0..<(turn.playedAt3011 * 2)), replyID: turn.replyID, generation: gen))
+            XCTAssertEqual(v.playedSamples, turn.playedAt3011)
+
+            v.synthesized(replyID: turn.replyID, generation: gen)
+            for (index, tail) in tails.enumerated() {
+                v.decodedDelegated(tail, replyID: turn.replyID, generation: gen)
+                XCTAssertFalse(v.invalid)
+                XCTAssertEqual(v.postSynthesisTailPackets, index + 1)
+            }
+            XCTAssertEqual(v.decodedSamples, turn.expectedPlayed)
+            XCTAssertFalse(v.played(full.subdata(in: (turn.playedAt3011 * 2)..<(turn.expectedPlayed * 2)), replyID: turn.replyID, generation: gen))
+            XCTAssertEqual(v.playedSamples, turn.expectedPlayed)
+            XCTAssertFalse(v.played(Self.makePCMDrainSilence(count: silence - 1), replyID: turn.replyID, generation: gen))
+            XCTAssertTrue(v.played(Self.makePCMDrainSilence(count: 1), replyID: turn.replyID, generation: gen))
+            XCTAssertTrue(v.didDrain)
+            XCTAssertFalse(v.invalid)
+            XCTAssertEqual(v.silentPlayerSamples, silence)
+            XCTAssertEqual(v.postSynthesisTailSamples, turn.tailDeltas.reduce(0, +))
+        }
+        v.reset()
+        XCTAssertEqual(v.postSynthesisTailPackets, 0)
+        XCTAssertEqual(v.postSynthesisTailSamples, 0)
+    }
+
+    func testPCMDrainVerifierRejectsCurrentSessionTailWhenReorderedOrCorrupted() {
+        // Counts from timing.json; PCM bytes are simulated.
+        let gen = UUID(), otherGen = UUID()
+        let silence = Self.makePCMDrainSilence(count: DialogProviderPCMDrainVerifier.requiredSilentSamples)
+
+        // Turn 1 counts: 57510 + 11438 + 2349 = 71297, played@3011 = 6902
+        let t1Initial = Self.makePCMDrainAudible(count: 57_510)
+        let t1Tail1 = Self.makePCMDrainAudible(count: 11_438, startIndex: 57_510)
+        let t1Tail2 = Self.makePCMDrainAudible(count: 2_349, startIndex: 68_948)
+        let t1Full = t1Initial + t1Tail1 + t1Tail2
+
+        // 1. Not started / already caught up before 3011
+        for playedBefore3011 in [Data(), t1Initial] {
+            var v = DialogProviderPCMDrainVerifier()
+            v.decodedDelegated(t1Initial, replyID: "now-turn-1", generation: gen)
+            if !playedBefore3011.isEmpty {
+                XCTAssertFalse(v.played(playedBefore3011, replyID: "now-turn-1", generation: gen))
+            }
+            v.synthesized(replyID: "now-turn-1", generation: gen)
+            v.decodedDelegated(t1Tail1, replyID: "now-turn-1", generation: gen)
+            XCTAssertTrue(v.invalid)
+            XCTAssertEqual(v.postSynthesisTailPackets, 0)
+            let rest = playedBefore3011.isEmpty ? t1Full : (t1Tail1 + t1Tail2)
+            XCTAssertFalse(v.played(rest + silence, replyID: "now-turn-1", generation: gen))
+            XCTAssertFalse(v.didDrain)
+        }
+
+        // 2. 3018 overtaking 3100 tail2 after 3011 (freeze-to-enqueue inversion failure mode)
+        var overtaken = DialogProviderPCMDrainVerifier()
+        overtaken.decodedDelegated(t1Initial, replyID: "now-turn-1", generation: gen)
+        XCTAssertFalse(overtaken.played(t1Full.subdata(in: 0..<(6_902 * 2)), replyID: "now-turn-1", generation: gen))
+        overtaken.synthesized(replyID: "now-turn-1", generation: gen)
+        overtaken.decodedDelegated(t1Tail1, replyID: "now-turn-1", generation: gen)
+        XCTAssertFalse(overtaken.played(t1Full.subdata(in: (6_902 * 2)..<(71_297 * 2)), replyID: "now-turn-1", generation: gen))
+        overtaken.decodedDelegated(t1Tail2, replyID: "now-turn-1", generation: gen)
+        XCTAssertTrue(overtaken.invalid)
+        XCTAssertEqual(overtaken.postSynthesisTailPackets, 1)
+        XCTAssertEqual(overtaken.postSynthesisTailSamples, 11_438)
+        XCTAssertFalse(overtaken.played(silence, replyID: "now-turn-1", generation: gen))
+        XCTAssertFalse(overtaken.didDrain)
+
+        // 3. Same-length digest mismatch on tail2 and 1-sample truncation
+        let wrongTail2 = Self.makePCMDrainAudible(count: 2_349, startIndex: 100_000)
+        let badPayloads = [
+            (t1Initial + t1Tail1).subdata(in: (6_902 * 2)..<(68_948 * 2)) + wrongTail2,
+            t1Full.subdata(in: (6_902 * 2)..<(71_296 * 2)),
+        ]
+        for payload in badPayloads {
+            var v = DialogProviderPCMDrainVerifier()
+            v.decodedDelegated(t1Initial, replyID: "now-turn-1", generation: gen)
+            XCTAssertFalse(v.played(t1Full.subdata(in: 0..<(6_902 * 2)), replyID: "now-turn-1", generation: gen))
+            v.synthesized(replyID: "now-turn-1", generation: gen)
+            v.decodedDelegated(t1Tail1, replyID: "now-turn-1", generation: gen)
+            v.decodedDelegated(t1Tail2, replyID: "now-turn-1", generation: gen)
+            XCTAssertFalse(v.played(payload, replyID: "now-turn-1", generation: gen))
+            XCTAssertFalse(v.played(silence, replyID: "now-turn-1", generation: gen))
+            XCTAssertFalse(v.didDrain)
+        }
+
+        // Turn 2 counts: 80677 + 12415 + 1904 = 94996, played@3011 = 13260
+        let t2Initial = Self.makePCMDrainAudible(count: 80_677)
+        let t2Tail1 = Self.makePCMDrainAudible(count: 12_415, startIndex: 80_677)
+        let t2Tail2 = Self.makePCMDrainAudible(count: 1_904, startIndex: 93_092)
+        var iso = DialogProviderPCMDrainVerifier()
+        iso.decodedDelegated(t2Initial, replyID: "now-turn-2", generation: gen)
+        XCTAssertFalse(iso.played(t2Initial.subdata(in: 0..<(13_260 * 2)), replyID: "now-turn-2", generation: gen))
+        iso.synthesized(replyID: "now-turn-2", generation: gen)
+        iso.decodedDelegated(t2Tail1, replyID: "now-turn-2-other", generation: gen)
+        iso.decodedDelegated(t2Tail2, replyID: "now-turn-2", generation: otherGen)
+        XCTAssertFalse(iso.invalid)
+        XCTAssertEqual(iso.postSynthesisTailPackets, 0)
+        XCTAssertFalse(iso.played((t2Initial + t2Tail1 + t2Tail2).subdata(in: (13_260 * 2)..<(94_996 * 2)), replyID: "now-turn-2", generation: gen))
+        XCTAssertFalse(iso.played(silence, replyID: "now-turn-2", generation: gen))
+        XCTAssertFalse(iso.didDrain)
+
+        // Turn 3 counts: 23273 (no tail), played@3011 = 934
+        let t3Full = Self.makePCMDrainAudible(count: 23_273)
+        var t3Tail = DialogProviderPCMDrainVerifier()
+        t3Tail.decodedDelegated(t3Full, replyID: "now-turn-3", generation: gen)
+        XCTAssertFalse(t3Tail.played(t3Full, replyID: "now-turn-3", generation: gen))
+        t3Tail.synthesized(replyID: "now-turn-3", generation: gen)
+        t3Tail.decodedDelegated(Self.makePCMDrainAudible(count: 1, startIndex: 23_273), replyID: "now-turn-3", generation: gen)
+        XCTAssertTrue(t3Tail.invalid)
+        XCTAssertFalse(t3Tail.played(silence, replyID: "now-turn-3", generation: gen))
+        XCTAssertFalse(t3Tail.didDrain)
+
+        var bundled = DialogProviderPCMDrainVerifier()
+        bundled.decodedDelegated(t3Full, replyID: "now-turn-3", generation: gen)
+        XCTAssertFalse(bundled.played(t3Full.subdata(in: 0..<(934 * 2)), replyID: "now-turn-3", generation: gen))
+        bundled.synthesized(replyID: "now-turn-3", generation: gen)
+        XCTAssertFalse(bundled.played(t3Full.subdata(in: (934 * 2)..<(23_273 * 2)) + silence, replyID: "now-turn-3", generation: gen))
+        XCTAssertEqual(bundled.silentPlayerSamples, 0)
+        XCTAssertTrue(bundled.played(silence, replyID: "now-turn-3", generation: gen))
+        XCTAssertTrue(bundled.didDrain)
+    }
+
+    private static func makePCMDrainAudible(count: Int, startIndex: Int = 0) -> Data {
+        var data = Data(capacity: count * 2)
+        for i in 0..<count {
+            let magnitude = UInt16(((startIndex + i) % 30_000) + 1)
+            let value: UInt16 = ((startIndex + i) & 1 == 0) ? magnitude : (~magnitude &+ 1)
+            data.append(UInt8(truncatingIfNeeded: value))
+            data.append(UInt8(truncatingIfNeeded: value >> 8))
+        }
+        return data
+    }
+
+    private static func makePCMDrainSilence(count: Int) -> Data { Data(count: count * 2) }
+
+    func testPCMDrainVerifierReplaysReal3011Then3100TailRace() {
+        var v = DialogProviderPCMDrainVerifier()
+        let gen = UUID(), r = "reply-real-replay"
+        let initial = Self.makePCMDrainAudible(count: 163_841)
+        let tail1 = Self.makePCMDrainAudible(count: 11_903, startIndex: 163_841)
+        let tail2 = Self.makePCMDrainAudible(count: 1_885, startIndex: 175_744)
+        let full = initial + tail1 + tail2
+        v.decodedDelegated(initial, replyID: r, generation: gen)
+        XCTAssertEqual(v.decodedSamples, 163_841)
+        XCTAssertFalse(v.played(full.subdata(in: 0..<(22_742 * 2)), replyID: r, generation: gen))
+        XCTAssertEqual(v.playedSamples, 22_742)
+        v.synthesized(replyID: r, generation: gen)
+        v.decodedDelegated(tail1, replyID: r, generation: gen)
+        XCTAssertFalse(v.invalid)
+        XCTAssertEqual(v.decodedSamples, 175_744)
+        v.decodedDelegated(tail2, replyID: r, generation: gen)
+        XCTAssertFalse(v.invalid)
+        XCTAssertEqual(v.decodedSamples, 177_629)
+        XCTAssertEqual(v.postSynthesisTailPackets, 2)
+        XCTAssertEqual(v.postSynthesisTailSamples, 13_788)
+        XCTAssertFalse(v.played(full.subdata(in: (22_742 * 2)..<(177_629 * 2)), replyID: r, generation: gen))
+        XCTAssertFalse(v.played(Self.makePCMDrainSilence(count: 4_799), replyID: r, generation: gen))
+        XCTAssertTrue(v.played(Self.makePCMDrainSilence(count: 1), replyID: r, generation: gen))
+        XCTAssertTrue(v.didDrain)
+        XCTAssertEqual(v.silentPlayerSamples, DialogProviderPCMDrainVerifier.requiredSilentSamples)
+        v.reset()
+        XCTAssertEqual(v.postSynthesisTailPackets, 0)
+        XCTAssertEqual(v.postSynthesisTailSamples, 0)
+    }
+
+    func testPCMDrainVerifierRejectsTailWhenNotStartedOrCaughtUp() {
+        let gen = UUID(), initial = Self.makePCMDrainAudible(count: 1_000)
+        let tail = Self.makePCMDrainAudible(count: 200, startIndex: 1_000)
+        for idleFirst in [false, true] {
+            var v = DialogProviderPCMDrainVerifier()
+            v.decodedDelegated(initial, replyID: "r", generation: gen)
+            v.synthesized(replyID: "r", generation: gen)
+            if idleFirst { XCTAssertFalse(v.played(Self.makePCMDrainSilence(count: 4_800), replyID: "r", generation: gen)) }
+            v.decodedDelegated(tail, replyID: "r", generation: gen)
+            XCTAssertTrue(v.invalid)
+            XCTAssertEqual(v.decodedSamples, 1_000)
+            XCTAssertEqual(v.postSynthesisTailPackets, 0)
+            XCTAssertEqual(v.postSynthesisTailSamples, 0)
+            XCTAssertFalse(v.played(initial + tail + Self.makePCMDrainSilence(count: 4_800), replyID: "r", generation: gen))
+        }
+        var caught = DialogProviderPCMDrainVerifier()
+        caught.decodedDelegated(initial, replyID: "r", generation: gen)
+        XCTAssertFalse(caught.played(initial, replyID: "r", generation: gen))
+        caught.synthesized(replyID: "r", generation: gen)
+        caught.decodedDelegated(tail, replyID: "r", generation: gen)
+        XCTAssertTrue(caught.invalid)
+        XCTAssertEqual(caught.decodedSamples, 1_000)
+        XCTAssertEqual(caught.postSynthesisTailPackets, 0)
+        XCTAssertEqual(caught.postSynthesisTailSamples, 0)
+        XCTAssertFalse(caught.played(tail + Self.makePCMDrainSilence(count: 4_800), replyID: "r", generation: gen))
+    }
+
+    func testPCMDrainVerifierRejectsHashMismatchAndIsolatesCrossGeneration() {
+        let gen = UUID(), otherGen = UUID(), initial = Self.makePCMDrainAudible(count: 100)
+        let tail = Self.makePCMDrainAudible(count: 40, startIndex: 100)
+        var mismatch = DialogProviderPCMDrainVerifier()
+        mismatch.decodedDelegated(initial, replyID: "r1", generation: gen)
+        XCTAssertFalse(mismatch.played(initial.subdata(in: 0..<100), replyID: "r1", generation: gen))
+        mismatch.synthesized(replyID: "r1", generation: gen)
+        mismatch.decodedDelegated(tail, replyID: "r1", generation: gen)
+        XCTAssertEqual(mismatch.postSynthesisTailPackets, 1)
+        XCTAssertEqual(mismatch.postSynthesisTailSamples, 40)
+        let wrongTail = Self.makePCMDrainAudible(count: 40, startIndex: 5_000)
+        XCTAssertFalse(mismatch.played(initial.subdata(in: 100..<200) + wrongTail, replyID: "r1", generation: gen))
+        XCTAssertFalse(mismatch.played(Self.makePCMDrainSilence(count: 4_800), replyID: "r1", generation: gen))
+        var iso = DialogProviderPCMDrainVerifier()
+        iso.decodedDelegated(initial, replyID: "r1", generation: gen)
+        XCTAssertFalse(iso.played(initial.subdata(in: 0..<100), replyID: "r1", generation: gen))
+        iso.synthesized(replyID: "r1", generation: gen)
+        iso.decodedDelegated(tail, replyID: "r2", generation: gen)
+        iso.decodedDelegated(tail, replyID: "r1", generation: otherGen)
+        XCTAssertFalse(iso.invalid)
+        XCTAssertEqual(iso.decodedSamples, 100)
+        XCTAssertEqual(iso.postSynthesisTailPackets, 0)
+        XCTAssertEqual(iso.postSynthesisTailSamples, 0)
+        XCTAssertFalse(iso.played(initial.subdata(in: 100..<200), replyID: "r1", generation: gen))
+        XCTAssertTrue(iso.played(Self.makePCMDrainSilence(count: 4_800), replyID: "r1", generation: gen))
+    }
+
+    func testPCMDrainVerifierHandlesEmptyOddSilenceSpecialAndUnalignedSamples() {
+        let gen = UUID()
+        for bad in [Data(), Data([0x01])] {
+            var v = DialogProviderPCMDrainVerifier()
+            v.decodedDelegated(Data([1, 0, 2, 0]), replyID: "r", generation: gen)
+            XCTAssertFalse(v.played(Data([1, 0]), replyID: "r", generation: gen))
+            v.synthesized(replyID: "r", generation: gen)
+            v.decodedDelegated(bad, replyID: "r", generation: gen)
+            XCTAssertTrue(v.invalid)
+            XCTAssertEqual(v.postSynthesisTailPackets, 0)
+            XCTAssertEqual(v.postSynthesisTailSamples, 0)
+        }
+        var v = DialogProviderPCMDrainVerifier()
+        v.decodedDelegated(Data([1, 0, 2, 0]), replyID: "r", generation: gen)
+        XCTAssertFalse(v.played(Data([1, 0]), replyID: "r", generation: gen))
+        v.synthesized(replyID: "r", generation: gen)
+        v.decodedDelegated(Self.makePCMDrainSilence(count: 4_800), replyID: "r", generation: gen)
+        XCTAssertFalse(v.invalid)
+        XCTAssertEqual(v.silentPlayerSamples, 0)
+        let unalignedTail = Data([0xAA, 0, 0, 0, 128, 0, 0, 1, 0, 255, 255, 0, 1, 0, 0]).dropFirst()
+        v.decodedDelegated(unalignedTail, replyID: "r", generation: gen)
+        XCTAssertFalse(v.invalid)
+        XCTAssertEqual(v.decodedSamples, 6)
+        XCTAssertEqual(v.postSynthesisTailPackets, 1)
+        XCTAssertEqual(v.postSynthesisTailSamples, 4)
+        let unalignedPlayed = Data([0x55, 2, 0, 0, 128, 1, 0, 0, 0, 255, 255, 0, 1]).dropFirst()
+        XCTAssertFalse(v.played(unalignedPlayed, replyID: "r", generation: gen))
+        XCTAssertTrue(v.played(Self.makePCMDrainSilence(count: 4_800), replyID: "r", generation: gen))
+    }
+}
+extension OwnerTruthContractsTests {
+    func testStoreTimestampRoundtripGuard() throws {
+        let (_, lease) = try makeActiveRuntime()
+        let rootDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owner-truth-ts-guard-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDirectory) }
+
+        let baseSeconds: TimeInterval = 1_797_910_000
+        let text = "timestamp roundtrip guard"
+        let cases: [(label: String, fraction: TimeInterval)] = [
+            ("zero", 0.0),
+            ("quarter", 0.25),
+            ("half", 0.5),
+            ("us-999000", 0.999_000),
+            ("us-999250", 0.999_250),
+            ("us-999499", 0.999_499),
+            ("us-999500", 0.999_500),
+            ("us-999501", 0.999_501),
+            ("us-999750", 0.999_750),
+            ("us-999950", 0.999_950),
+            ("us-999999", 0.999_999),
+            ("base-nextDown", baseSeconds.nextDown - baseSeconds),
+            ("next-int-nextDown", (baseSeconds + 1.0).nextDown - baseSeconds),
+        ]
+
+        for testCase in cases {
+            let timestamp = Date(timeIntervalSince1970: baseSeconds + testCase.fraction)
+            let sessionID = "ts-guard-\(testCase.label)"
+            do {
+                let store = OwnerTruthInterviewLiveTurnOutboxStore(
+                    rootDirectory: rootDirectory,
+                    now: { timestamp }
+                )
+                _ = try store.enqueue(
+                    role: .owner,
+                    text: text,
+                    for: lease,
+                    productSessionID: sessionID
+                )
+                let reopened = OwnerTruthInterviewLiveTurnOutboxStore(
+                    rootDirectory: rootDirectory,
+                    now: { timestamp }
+                )
+                let reloaded = try reopened.load(for: lease, productSessionID: sessionID)
+                XCTAssertNotNil(
+                    reloaded,
+                    "Expected persisted snapshot for fraction=\(testCase.fraction) (\(testCase.label))"
+                )
+            } catch {
+                XCTFail(
+                    "Store timestamp roundtrip failed for fraction=\(testCase.fraction) (\(testCase.label)), session=\(sessionID): \(error)"
+                )
+            }
+        }
+    }
+}
+extension OwnerTruthContractsTests {
+    func testStoreCanonicalPathTimestampEndOfSecondRoundtrip() throws {
+        let (_, lease) = try makeActiveRuntime()
+        let rootDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owner-truth-canonical-ts-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDirectory) }
+
+        let baseSeconds: TimeInterval = 1_797_910_000
+        let cases: [(label: String, fraction: TimeInterval)] = [
+            ("zero", 0.0),
+            ("us-999499", 0.999_499),
+            ("us-999500", 0.999_500),
+            ("us-999501", 0.999_501),
+            ("us-999750", 0.999_750),
+            ("us-999950", 0.999_950),
+            ("us-999999", 0.999_999),
+            ("base-nextDown", baseSeconds.nextDown - baseSeconds),
+            ("next-int-nextDown", (baseSeconds + 1.0).nextDown - baseSeconds),
+        ]
+
+        for testCase in cases {
+            let timestamp = Date(timeIntervalSince1970: baseSeconds + testCase.fraction)
+            let sessionID = "canonical-ts-\(testCase.label)"
+            let event = NativeLiveCanonicalTranscriptEvent(
+                canonicalTurnID: "turn-\(testCase.label)",
+                role: .owner,
+                text: "canonical 秒尾往返校验 \(testCase.label)",
+                finality: .complete,
+                capturedAt: timestamp
+            )
+            let store = OwnerTruthInterviewLiveTurnOutboxStore(
+                rootDirectory: rootDirectory,
+                now: { timestamp }
+            )
+            let written = try store.upsertCanonicalTurn(
+                event,
+                for: lease,
+                productSessionID: sessionID
+            )
+            let writtenDelivery = try XCTUnwrap(
+                written.pendingTurns.first,
+                "Expected flushed pending turn for \(testCase.label)"
+            )
+
+            let reopened = OwnerTruthInterviewLiveTurnOutboxStore(
+                rootDirectory: rootDirectory,
+                now: { timestamp.addingTimeInterval(5) }
+            )
+            let reloaded = try XCTUnwrap(
+                reopened.load(for: lease, productSessionID: sessionID),
+                "Expected reloaded snapshot for \(testCase.label)"
+            )
+            XCTAssertEqual(reloaded.pendingTurns, [writtenDelivery], "Mismatch after reopen for \(testCase.label)")
+
+            let duplicate = try reopened.upsertCanonicalTurn(
+                event,
+                for: lease,
+                productSessionID: sessionID
+            )
+            XCTAssertEqual(duplicate.pendingTurns, [writtenDelivery], "Duplicate canonical event must not append for \(testCase.label)")
+        }
+    }
+
+    func testStoreRejectsTamperedTextAndTimestamp() throws {
+        func singleEnvelopeURL(in directory: URL) throws -> URL {
+            let enumerator = FileManager.default.enumerator(
+                at: directory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            let jsonURLs = (enumerator?.compactMap { $0 as? URL } ?? []).filter {
+                $0.pathExtension == "json"
+            }
+            XCTAssertEqual(jsonURLs.count, 1)
+            return try XCTUnwrap(jsonURLs.first)
+        }
+
+        func assertRejected(_ directory: URL, sessionID: String, lease: AccountLease, label: String) {
+            let reopened = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: directory)
+            XCTAssertThrowsError(try reopened.load(for: lease, productSessionID: sessionID), label) { error in
+                guard case OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope = error else {
+                    XCTFail("Expected invalidPersistenceEnvelope for \(label), got \(error)")
+                    return
+                }
+            }
+        }
+
+        let (_, lease) = try makeActiveRuntime()
+        let baseSeconds: TimeInterval = 1_797_910_000
+        let timestamp = Date(timeIntervalSince1970: baseSeconds + 0.999_750)
+        let iso = ISO8601DateFormatter()
+
+        let mutations: [(label: String, apply: (inout [String: Any]) throws -> Void)] = [
+            ("tamper-text", { delivery in
+                delivery["text"] = "被篡改的正文"
+            }),
+            ("tamper-timestamp-next-second", { delivery in
+                let original = try XCTUnwrap(delivery["capturedAt"] as? String)
+                let date = try XCTUnwrap(iso.date(from: original))
+                delivery["capturedAt"] = iso.string(from: date.addingTimeInterval(1))
+            }),
+            ("tamper-timestamp-prev-second", { delivery in
+                let original = try XCTUnwrap(delivery["capturedAt"] as? String)
+                let date = try XCTUnwrap(iso.date(from: original))
+                delivery["capturedAt"] = iso.string(from: date.addingTimeInterval(-1))
+            }),
+            ("tamper-text-and-timestamp", { delivery in
+                let original = try XCTUnwrap(delivery["capturedAt"] as? String)
+                let date = try XCTUnwrap(iso.date(from: original))
+                delivery["text"] = "同时篡改正文与时间"
+                delivery["capturedAt"] = iso.string(from: date.addingTimeInterval(1))
+            }),
+        ]
+
+        for mutation in mutations {
+            let rootDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("owner-truth-tamper-\(mutation.label)-\(UUID().uuidString.lowercased())", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: rootDirectory) }
+
+            let sessionID = "tamper-\(mutation.label)"
+            let store = OwnerTruthInterviewLiveTurnOutboxStore(
+                rootDirectory: rootDirectory,
+                now: { timestamp }
+            )
+            _ = try store.enqueue(
+                role: .owner,
+                text: "原始正文",
+                for: lease,
+                productSessionID: sessionID
+            )
+
+            let fileURL = try singleEnvelopeURL(in: rootDirectory)
+            var rootObject = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any]
+            )
+            var pendingTurns = try XCTUnwrap(rootObject["pendingTurns"] as? [[String: Any]])
+            var delivery = try XCTUnwrap(pendingTurns.first?["delivery"] as? [String: Any])
+            try mutation.apply(&delivery)
+            pendingTurns[0]["delivery"] = delivery
+            rootObject["pendingTurns"] = pendingTurns
+            let tamperedData = try JSONSerialization.data(withJSONObject: rootObject, options: [.sortedKeys])
+            try tamperedData.write(to: fileURL, options: .atomic)
+
+            assertRejected(rootDirectory, sessionID: sessionID, lease: lease, label: mutation.label)
+        }
+    }
+
+    func testStoreReopenPreservesPersistedBytesWithoutRewrite() throws {
+        let (_, lease) = try makeActiveRuntime()
+        let rootDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owner-truth-reopen-no-rewrite-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDirectory) }
+
+        let baseSeconds: TimeInterval = 1_797_910_000
+        let timestamp = Date(timeIntervalSince1970: baseSeconds + 0.999_750)
+        let sessionID = "reopen-no-rewrite"
+
+        let writer = OwnerTruthInterviewLiveTurnOutboxStore(
+            rootDirectory: rootDirectory,
+            now: { timestamp }
+        )
+        let written = try writer.enqueue(
+            role: .owner,
+            text: "重开不得重写",
+            for: lease,
+            productSessionID: sessionID
+        )
+
+        let enumerator = FileManager.default.enumerator(
+            at: rootDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        let jsonURLs = (enumerator?.compactMap { $0 as? URL } ?? []).filter {
+            $0.pathExtension == "json"
+        }
+        XCTAssertEqual(jsonURLs.count, 1)
+        let fileURL = try XCTUnwrap(jsonURLs.first)
+        let rawBefore = try Data(contentsOf: fileURL)
+
+        var writeCount = 0
+        let reopened = OwnerTruthInterviewLiveTurnOutboxStore(
+            rootDirectory: rootDirectory,
+            now: { Date(timeIntervalSince1970: baseSeconds + 10) },
+            atomicWrite: { _, _ in
+                writeCount += 1
+                XCTFail("Reopen/load must not rewrite persisted envelope")
+            }
+        )
+        let reloaded = try XCTUnwrap(reopened.load(for: lease, productSessionID: sessionID))
+        let rawAfter = try Data(contentsOf: fileURL)
+
+        XCTAssertEqual(writeCount, 0)
+        XCTAssertEqual(rawAfter, rawBefore)
+        XCTAssertEqual(reloaded.pendingTurns, written.pendingTurns)
+        XCTAssertEqual(reloaded.frozenAppendCommands, written.frozenAppendCommands)
+    }
+
+    func testStoreLoadsLegacyCompatibleEnvelope() throws {
+        func legacyContentHash(
+            commandID: String,
+            messageID: String,
+            clientSequenceNumber: Int,
+            role: String,
+            capturedAt: Date,
+            text: String
+        ) -> String {
+            let payload = [
+                "owner-truth-live-turn-v1",
+                commandID,
+                messageID.lowercased(),
+                String(clientSequenceNumber),
+                role,
+                ISO8601DateFormatter().string(from: capturedAt),
+                text,
+            ].map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
+            return SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        let (_, lease) = try makeActiveRuntime()
+        let baseSeconds: TimeInterval = 1_725_000_000
+        let fractions: [(label: String, fraction: TimeInterval)] = [
+            ("int", 0.0),
+            ("quarter", 0.25),
+            ("half", 0.5),
+            ("us-999000", 0.999_000),
+            ("us-999499", 0.999_499),
+        ]
+        let optionalEnvelopeKeys = [
+            "canonicalTurns",
+            "canonicalMembers",
+            "canonicalCaptureIssues",
+            "closeManifest",
+            "resolvedCloseManifestHandoffIDs",
+            "handledCanonicalHandoffs",
+            "canonicalOverflowGap",
+            "nextCaptureOrdinal",
+            "preparedStartCommand",
+            "startDispatchState",
+            "acceptedRecoveryProtocol",
+            "recoveryProgress",
+            "recoveryReplayDeadline",
+            "recoveryReplayNotBefore",
+            "recoveryReplayCycleID",
+            "recoveryReplayCycleCount",
+            "recoveryGracefulStopRequestedAt",
+        ]
+        let iso = ISO8601DateFormatter()
+
+        for item in fractions {
+            let rootDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("owner-truth-legacy-\(item.label)-\(UUID().uuidString.lowercased())", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: rootDirectory) }
+
+            let timestamp = Date(timeIntervalSince1970: baseSeconds + item.fraction)
+            let sessionID = "legacy-\(item.label)"
+            let store = OwnerTruthInterviewLiveTurnOutboxStore(
+                rootDirectory: rootDirectory,
+                now: { timestamp }
+            )
+            let written = try store.enqueue(
+                role: .owner,
+                text: "旧包兼容性回归 \(item.label)",
+                for: lease,
+                productSessionID: sessionID
+            )
+
+            let enumerator = FileManager.default.enumerator(
+                at: rootDirectory,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            let jsonURLs = (enumerator?.compactMap { $0 as? URL } ?? []).filter {
+                $0.pathExtension == "json"
+            }
+            XCTAssertEqual(jsonURLs.count, 1)
+            let fileURL = try XCTUnwrap(jsonURLs.first)
+
+            var rootObject = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any]
+            )
+            var pendingTurns = try XCTUnwrap(rootObject["pendingTurns"] as? [[String: Any]])
+            let storedHash = try XCTUnwrap(pendingTurns[0]["contentHash"] as? String)
+            let delivery = try XCTUnwrap(pendingTurns[0]["delivery"] as? [String: Any])
+            let capturedAtString = try XCTUnwrap(delivery["capturedAt"] as? String)
+            let capturedAtDate = try XCTUnwrap(iso.date(from: capturedAtString))
+            let expectedLegacyHash = legacyContentHash(
+                commandID: try XCTUnwrap(delivery["commandID"] as? String),
+                messageID: try XCTUnwrap(delivery["messageID"] as? String),
+                clientSequenceNumber: try XCTUnwrap(delivery["clientSequenceNumber"] as? Int),
+                role: try XCTUnwrap(delivery["role"] as? String),
+                capturedAt: capturedAtDate,
+                text: try XCTUnwrap(delivery["text"] as? String)
+            )
+            XCTAssertEqual(storedHash, expectedLegacyHash, "Legacy hash must match for \(item.label)")
+
+            for key in optionalEnvelopeKeys {
+                rootObject.removeValue(forKey: key)
+            }
+            pendingTurns[0]["contentHash"] = expectedLegacyHash
+            pendingTurns[0].removeValue(forKey: "dispatchState")
+            rootObject["pendingTurns"] = pendingTurns
+            let legacyData = try JSONSerialization.data(withJSONObject: rootObject, options: [.sortedKeys])
+            try legacyData.write(to: fileURL, options: .atomic)
+
+            let reopened = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: rootDirectory)
+            let reloaded = try XCTUnwrap(
+                reopened.load(for: lease, productSessionID: sessionID),
+                "Legacy envelope must remain loadable for \(item.label)"
+            )
+            XCTAssertEqual(reloaded.pendingTurns, written.pendingTurns)
+        }
     }
 }

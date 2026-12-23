@@ -2,6 +2,8 @@ import Foundation
 import CryptoKit
 import zlib
 
+enum LiveTransportAction { case finishConnection, cancel }
+
 enum LiveContextQuestionIdentityPolicy {
     // Bind context updates to an explicit SDK question, including on a normal launch.
     static let isEnabled = true
@@ -1512,6 +1514,7 @@ struct LiveSealedQuestionGate {
         var interim: String?
         var final: NativeLiveCanonicalTranscriptEvent?
         var blocked: Block?
+        var textConflictSource: TextConflictSource?
     }
     enum Block: String {
         case overlap, badIdentity, wrongMember, missingInterim, textConflict, invalidLength
@@ -1519,6 +1522,10 @@ struct LiveSealedQuestionGate {
     }
     private(set) var lastBlock: Block?
     private(set) var lastBlockedOrdinal: UInt64?
+    enum TextConflictSource: String {
+        case interimFinalMismatch, distinctFinals
+    }
+    private(set) var lastTextConflictSource: TextConflictSource?
 
     private mutating func reject(_ reason: Block, ordinal: UInt64) -> LiveSealedQuestion? {
         lastBlock = reason
@@ -1570,6 +1577,63 @@ struct LiveSealedQuestionGate {
         text.filter { !$0.isWhitespace && !"，。？！?!".contains($0) }
     }
 
+    private static func yearComparisonTokens(_ text: String) -> [String] {
+        // Recognize years BEFORE removing punctuation/space: joining fragments
+        // must never manufacture a complete year. A year is one opaque token,
+        // so ordinary digits cannot compare equal to a recognized year token.
+        let characters = Array(text)
+        let digits: [Character: Character] = [
+            "0":"0", "1":"1", "2":"2", "3":"3", "4":"4",
+            "5":"5", "6":"6", "7":"7", "8":"8", "9":"9",
+            "零":"0", "〇":"0", "一":"1", "二":"2", "三":"3",
+            "四":"4", "五":"5", "六":"6", "七":"7", "八":"8", "九":"9"
+        ]
+        func numeric(_ character: Character) -> Bool {
+            character.wholeNumberValue != nil || "零〇○一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟萬億點点".contains(character)
+        }
+        func safeStart(_ index: Int) -> Bool {
+            var previous = index - 1
+            while previous >= 0 {
+                let character = characters[previous]
+                if numeric(character) { return false }
+                if character.unicodeScalars.contains(where: { CharacterSet.symbols.contains($0) }) {
+                    return false
+                }
+                if "+-−－﹣﹢±".contains(character) { return false }
+                if character.isWhitespace || character.unicodeScalars.allSatisfy({ CharacterSet.punctuationCharacters.contains($0) }) {
+                    previous -= 1
+                    continue
+                }
+                break
+            }
+            return true
+        }
+        var tokens: [String] = []
+        var index = 0
+        while index < characters.count {
+            if index + 4 < characters.count, digits[characters[index]] != nil {
+                let run = Array(characters[index..<(index + 4)])
+                let arabic = run.allSatisfy { "0123456789".contains($0) }
+                let chinese = run.allSatisfy { "零〇一二三四五六七八九".contains($0) }
+                var yearEnd = index + 4
+                while yearEnd < characters.count && characters[yearEnd].isWhitespace { yearEnd += 1 }
+                if (arabic || chinese), let first = digits[run[0]], first != "0",
+                   yearEnd < characters.count, characters[yearEnd] == "年", safeStart(index) {
+                    tokens.append("year:" + String(run.compactMap { digits[$0] }))
+                    tokens.append("年")
+                    index = yearEnd + 1
+                    continue
+                }
+            }
+            let character = characters[index]
+            if !character.isWhitespace && !"，。？！?!".contains(character) {
+                tokens.append(String(character))
+            }
+            index += 1
+        }
+        return tokens
+    }
+
     mutating func observe(_ kind: DialogProviderCanonicalIngressKind, data: Data,
                           result: DialogProviderCanonicalIngressResult) -> LiveSealedQuestion? {
         guard kind == .asrInfo || kind == .asrResponse || kind == .asrEnded else { return nil }
@@ -1581,6 +1645,7 @@ struct LiveSealedQuestionGate {
             current = nil
             lastBlock = nil
             lastBlockedOrdinal = nil
+            lastTextConflictSource = nil
             let overlap = window != nil
             window = nil
             guard kind != .asrEnded, let m = result.member, m.role == .owner,
@@ -1592,6 +1657,7 @@ struct LiveSealedQuestionGate {
         guard var w = window else { return nil }
         if kind == .asrEnded {
             window = nil
+            lastTextConflictSource = w.textConflictSource
             if let block = w.blocked { return reject(block, ordinal: lastOrdinal) }
             guard data.isEmpty || LiveContextQuestionIdentityPolicy.allIDsMatch(data, expected: w.question)
             else { return reject(.badIdentity, ordinal: lastOrdinal) }
@@ -1619,13 +1685,20 @@ struct LiveSealedQuestionGate {
             if w.final == nil { w.interim = event.text }
         case .explicitFinal:
             if let existing = w.final {
-                if existing.text != event.text { w.blocked = .textConflict }
+                if existing.text != event.text {
+                    w.blocked = .textConflict
+                    w.textConflictSource = .distinctFinals
+                }
             } else if id == nil {
                 // Split SDK stream. Refuse a lone late final or a different
                 // sentence after another question was opened.
                 let stem = Self.normalized(w.interim ?? "")
                 if stem.isEmpty { w.blocked = .missingInterim }
-                else if stem != Self.normalized(event.text) { w.blocked = .textConflict }
+                else if stem != Self.normalized(event.text),
+                        Self.yearComparisonTokens(w.interim ?? "") != Self.yearComparisonTokens(event.text) {
+                    w.blocked = .textConflict
+                    w.textConflictSource = .interimFinalMismatch
+                }
             }
             if event.text.isEmpty || event.text.count > 512 { w.blocked = .invalidLength }
             w.final = event
@@ -2161,8 +2234,11 @@ struct DialogProviderPCMDrainVerifier {
     private(set) var generation: UUID?
     private(set) var replyID: String?
     private(set) var decodedSamples = 0
+    private(set) var receivedDecoderData = false
     private(set) var playedSamples = 0
     private(set) var silentPlayerSamples = 0
+    private(set) var postSynthesisTailPackets = 0
+    private(set) var postSynthesisTailSamples = 0
     private(set) var synthesisEnded = false
     private(set) var didDrain = false
     private(set) var invalid = false
@@ -2180,31 +2256,57 @@ struct DialogProviderPCMDrainVerifier {
         return self.replyID == replyID && self.generation == generation
     }
 
-    private static func audibleSamples(_ data: Data) -> Data? {
-        guard data.count % 2 == 0 else { return nil }
-        var result = Data()
-        result.reserveCapacity(data.count)
-        data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            for i in stride(from: 0, to: bytes.count, by: 2) {
+    private static func audibleSamples(_ data: Data, maxAudibleSamples: Int = Self.maximumSamples) -> Data? {
+        let count = data.count
+        guard count % 2 == 0 else { return nil }
+        guard count > 0 else { return Data() }
+        return data.withUnsafeBytes { raw in
+            var firstNonZero = 0
+            while firstNonZero < count {
                 // Ignore exact zero padding only, not quiet speech. SDK player
                 // callbacks include underrun/idle zeros absent from decoder PCM.
-                if bytes[i] != 0 || bytes[i + 1] != 0 {
-                    result.append(bytes[i]); result.append(bytes[i + 1])
+                if (raw[firstNonZero] | raw[firstNonZero + 1]) != 0 {
+                    break
                 }
+                firstNonZero += 2
             }
+            guard firstNonZero < count else { return Data() }
+            guard maxAudibleSamples > 0 else { return nil }
+            let remainingBytes = count - firstNonZero
+            let maxBytes = maxAudibleSamples <= (Int.max / 2) ? maxAudibleSamples * 2 : Int.max
+            let capacity = min(remainingBytes, maxBytes)
+            var result = Data(count: capacity)
+            var written = 0
+            let exceededBudget = result.withUnsafeMutableBytes { outRaw -> Bool in
+                var i = firstNonZero
+                while i < count {
+                    let lo = raw[i]
+                    let hi = raw[i + 1]
+                    if (lo | hi) != 0 {
+                        if written >= capacity { return true }
+                        outRaw[written] = lo
+                        outRaw[written + 1] = hi
+                        written += 2
+                    }
+                    i += 2
+                }
+                return false
+            }
+            guard !exceededBudget else { return nil }
+            if written < result.count { result.count = written }
+            return result
         }
-        return result
     }
 
     // For a submitted Live reply the server synthesis terminal can overtake
     // the decoder while earlier audio is still playing. Only extend the same
     // in-flight stream. Every added sample must match the actual player output.
-    private var decoderTailBlocked = false
-
     mutating func observeSpeechStart(question: String?, reply: String?,
                                       boundQuestion: String, boundReply: String) {
-        if question != boundQuestion || reply != boundReply { decoderTailBlocked = true }
+        if question != boundQuestion || reply != boundReply {
+            invalid = true
+            silentPlayerSamples = 0
+        }
     }
 
     mutating func decodedDelegated(_ data: Data, replyID: String, generation: UUID) {
@@ -2213,20 +2315,28 @@ struct DialogProviderPCMDrainVerifier {
             return
         }
         guard bind(replyID: replyID, generation: generation) else { return }
-        guard !data.isEmpty, let samples = Self.audibleSamples(data) else {
+        receivedDecoderData = true
+        guard !data.isEmpty,
+              let samples = Self.audibleSamples(data, maxAudibleSamples: Self.maximumSamples - decodedSamples) else {
             invalid = true; return
         }
         // Decoder padding never counts as post-playback silence.
         guard !samples.isEmpty else { return }
-        guard !decoderTailBlocked, playedSamples > 0, playedSamples < decodedSamples else {
+        guard playedSamples > 0, playedSamples < decodedSamples else {
             invalid = true; return
         }
         appendDecoded(samples)
+        if !invalid {
+            postSynthesisTailPackets += 1
+            postSynthesisTailSamples += samples.count / 2
+        }
     }
 
     mutating func decoded(_ data: Data, replyID: String?, generation: UUID) {
         guard bind(replyID: replyID, generation: generation) else { return }
-        guard !synthesisEnded, let samples = Self.audibleSamples(data) else {
+        receivedDecoderData = true
+        guard !synthesisEnded,
+              let samples = Self.audibleSamples(data, maxAudibleSamples: Self.maximumSamples - decodedSamples) else {
             invalid = true; return
         }
         appendDecoded(samples)
@@ -2248,7 +2358,9 @@ struct DialogProviderPCMDrainVerifier {
 
     mutating func played(_ data: Data, replyID: String?, generation: UUID) -> Bool {
         guard bind(replyID: replyID, generation: generation) else { return false }
-        guard let samples = Self.audibleSamples(data) else { invalid = true; return false }
+        guard let samples = Self.audibleSamples(data, maxAudibleSamples: Self.maximumSamples - playedSamples) else {
+            invalid = true; return false
+        }
         playedSamples += samples.count / 2
         if playedSamples > Self.maximumSamples { invalid = true; return false }
         playedHash.update(data: samples)
@@ -3201,6 +3313,7 @@ final class DialogEngineManager: NSObject {
     @discardableResult
     func observeLiveContextASR(_ text: String, isFinal: Bool, questionID: String? = nil, engineGeneration: UUID? = nil, turnSequence: Int? = nil, operationID: UUID? = nil) {}
     var isRetrievalFirstLive: Bool { false }
+    func liveTransportControl() -> ((LiveTransportAction) -> Bool)? { nil }
     func isCurrentSealedQuestion(_ q: LiveSealedQuestion) -> Bool { false }
     func claimSealedQuestion(_ q: LiveSealedQuestion, playback: Bool) -> Bool { false }
     func updateLiveContextAfterPlayback() {}
@@ -3462,6 +3575,8 @@ let SEDirectiveResumeRecorder = MICControlledSDKValue(rawValue: 1503)
 let SEDirectiveEventUpdateConfig = MICControlledSDKValue(rawValue: 3011)
 let SEEventConfigUpdated = MICControlledSDKValue(rawValue: 3022)
 let SEDirectiveStartEngine = MICControlledSDKValue(rawValue: 1000)
+let SEDirectiveEventFinishConnection = MICControlledSDKValue(rawValue: 3001)
+let SEDirectiveStopEngine = MICControlledSDKValue(rawValue: 1001)
 let SEDirectiveSyncStopEngine = MICControlledSDKValue(rawValue: 2001)
 let SEEngineError = MICControlledSDKValue(rawValue: 1003)
 let SEEngineStart = MICControlledSDKValue(rawValue: 1001)
@@ -3974,7 +4089,12 @@ final class DialogEngineManager: NSObject {
     private var providerSessionOperationId: UUID?
     private var pendingVoiceLaunchID: String?
     #if LIVE_MANAGER_CONTROLLED_SDK
-    private(set) var controlledCallbackDrainForTesting = 0
+    private var controlledCallbackDrainStorageForTesting = 0
+    var controlledCallbackDrainForTesting: Int {
+        providerCanonicalMemoryIngressLock.lock()
+        defer { providerCanonicalMemoryIngressLock.unlock() }
+        return controlledCallbackDrainStorageForTesting
+    }
     var controlledCanonicalIngressOpenForTesting: Bool {
         engineCallbackGeneration.map { rawCanonicalIngressRouter.accepts(engineGeneration: $0) } ?? false
     }
@@ -6675,21 +6795,27 @@ extension DialogEngineManager {
         }
         // Snapshot before queueing. A callback already waiting on main
         // when submitLiveAnswerText runs cannot acknowledge that command.
+        // Hold the lock from speechIngressID snapshot through freeze, test drain count,
+        // and main-queue enqueue so concurrent callbacks cannot invert execution order.
         providerCanonicalMemoryIngressLock.lock()
+        defer { providerCanonicalMemoryIngressLock.unlock() }
         let speechRequest = speechIngressID
-        providerCanonicalMemoryIngressLock.unlock()
-        let frozen = freezeProviderMessageAtIngress(
+        let frozen = freezeProviderMessageAtIngressLocked(
             type: type,
             data: data,
             engineGeneration: engineGeneration
         )
         #if LIVE_MANAGER_CONTROLLED_SDK
-        controlledCallbackDrainForTesting += 1
+        controlledCallbackDrainStorageForTesting += 1
         #endif
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             #if LIVE_MANAGER_CONTROLLED_SDK
-            defer { self.controlledCallbackDrainForTesting -= 1 }
+            defer {
+                self.providerCanonicalMemoryIngressLock.lock()
+                self.controlledCallbackDrainStorageForTesting -= 1
+                self.providerCanonicalMemoryIngressLock.unlock()
+            }
             #endif
             if let frozen {
                 self.handleProviderMessage(frozen, speechRequest: speechRequest)
@@ -6709,23 +6835,20 @@ extension DialogEngineManager {
         }
     }
 
-    private func freezeProviderMessageAtIngress(
+    private func freezeProviderMessageAtIngressLocked(
         type: SEMessageType,
         data: Data,
         engineGeneration: UUID
     ) -> DialogEngineFrozenProviderMessage? {
-        providerCanonicalMemoryIngressLock.lock()
         if let scope = farewellIngressScope, scope.generation == engineGeneration,
            case .assistant = canonicalMemoryEventKind(rawEventCode: Int(type.rawValue)),
            !scope.excludedReplyIDs.contains(DialogProviderEventMetadata(data: data).replyID ?? "") {
-            providerCanonicalMemoryIngressLock.unlock()
             return nil
         }
         // Only accepted backend answers enter the assistant ledger in this mode.
         // Never capture the audio provider's speculative chat stream.
         if sealedQuestionGate != nil,
            case .assistant = canonicalMemoryEventKind(rawEventCode: Int(type.rawValue)) {
-            providerCanonicalMemoryIngressLock.unlock()
             return nil
         }
         let frozenMemory = freezeCanonicalMemoryPacket(
@@ -6749,7 +6872,6 @@ extension DialogEngineManager {
                 block = sealedQuestionGate?.lastBlock
             }
         }
-        providerCanonicalMemoryIngressLock.unlock()
         guard let result = frozenMemory.result else { return nil }
         return DialogEngineFrozenProviderMessage(
             type: type,
@@ -6878,6 +7000,9 @@ extension DialogEngineManager {
             checkpoint: .runtime,
             requiresActiveOperation: true
         ) else { return false }
+        if isRetrievalFirstLive, providerSessionOperationId == context.dialogOperationId {
+            _ = rawCanonicalIngressRouter.sealActiveOwnerForStop(engineGeneration: context.engineGeneration)
+        }
         closeRawCanonicalIngressBinding(
             expectedDialogOperationID: context.dialogOperationId
         )
@@ -6895,6 +7020,41 @@ extension DialogEngineManager {
         providerSessionOperationId = nil
         requiresEngineRecreationBeforeNextDialog = true
         return true
+    }
+
+    /// Bind at session start. A late timer cannot stop a replacement engine.
+    /// Only a real SDK terminal callback seals ingress and notifies Echo.
+    func liveTransportControl() -> ((LiveTransportAction) -> Bool)? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isRetrievalFirstLive, let context = currentProviderCallbackContext(),
+              providerSessionOperationId == context.dialogOperationId else { return nil }
+        return { [weak self] action in
+            dispatchPrecondition(condition: .onQueue(.main))
+            guard let self, let engine = self.engine,
+                  self.isCurrentProviderCallbackContext(context, checkpoint: .request),
+                  self.providerSessionOperationId == context.dialogOperationId,
+                  self.isRetrievalFirstLive, self.isEngineReady, self.isDialogActive,
+                  !self.isEnding, !self.isAISpeaking, !self.isRecorderPaused,
+                  self.pendingTextReplyPlayback == nil, self.liveFarewellRequest == nil,
+                  !self.isDelegatedClientTTSSubmissionPending,
+                  self.delegatedClientPlaybackState.phase == .idle else { return false }
+            if action == .finishConnection {
+                return engine.send(SEDirectiveEventFinishConnection).rawValue == 0
+            }
+            let result = engine.send(SEDirectiveStopEngine)
+            PrivacySafeDiagnostics.log(subsystem: "DialogEngine", event: "liveTransportCancelRequested",
+                                       counts: ["result": Int(result.rawValue)])
+            // Even a rejected directive consumes this operation's attempt.
+            return true
+        }
+    }
+
+    private func reportInterruptedLiveTransport(_ context: DialogEngineProviderCallbackContext, code: Int) {
+        invalidateSilenceTimer()
+        restoreAudioSessionIfNeeded()
+        deliverProviderCallback(context, requiresActiveOperation: false) { _, delegate in
+            delegate.onError(error: DialogEngineError.sdkError(code: code, message: "语音连接已断开"))
+        }
     }
 
     private func handleProviderMessage(_ frozen: DialogEngineFrozenProviderMessage, speechRequest: UUID?) {
@@ -7066,7 +7226,9 @@ extension DialogEngineManager {
             ) {
                 return
             }
-            _ = finishProviderOperation(callbackContext)
+            let interrupted = isRetrievalFirstLive && !isEnding
+            guard finishProviderOperation(callbackContext), interrupted else { return }
+            reportInterruptedLiveTransport(callbackContext, code: Int(type.rawValue))
 
         // MARK: Session Events
         case SEEventSessionStarted:
@@ -7378,10 +7540,15 @@ extension DialogEngineManager {
             } else if let block = frozen.sealBlock, isRetrievalFirstLive {
                 providerCanonicalMemoryIngressLock.lock()
                 let stillBlocked = sealedQuestionGate?.lastBlockedOrdinal == frozen.callbackOrdinal
+                let conflictSource = sealedQuestionGate?.lastTextConflictSource
                 providerCanonicalMemoryIngressLock.unlock()
                 if stillBlocked {
+                    var states = ["reason": block.rawValue]
+                    if block == .textConflict, let conflictSource {
+                        states["conflictSource"] = conflictSource.rawValue
+                    }
                     PrivacySafeDiagnostics.log(subsystem: "DialogEngine", event: "liveQuestionUnverified",
-                                               states: ["reason": block.rawValue])
+                                               states: states)
                     deliverProviderCallback(callbackContext) { _, delegate in
                         delegate.onUnverifiedLiveQuestion()
                     }
@@ -7453,8 +7620,13 @@ extension DialogEngineManager {
             let replyCorrelation: DialogProviderReplyCorrelation
             if isRetrievalFirstLive, let question = submittedQuestion {
                 if let q = submittedSpeech.speechQuestion, let r = submittedSpeech.reply {
-                    providerPCMDrain.observeSpeechStart(question: ttsMetadata.questionID,
-                        reply: ttsMetadata.replyID, boundQuestion: q, boundReply: r)
+                    let isForeignTTSType = ttsMetadata.ttsType.map { $0 != "chat_tts_text" } ?? false
+                    providerPCMDrain.observeSpeechStart(
+                        question: isForeignTTSType ? nil : ttsMetadata.questionID,
+                        reply: isForeignTTSType ? nil : ttsMetadata.replyID,
+                        boundQuestion: q,
+                        boundReply: r
+                    )
                 }
                 guard delegatedClientPlaybackState.phase == .submitted,
                       let text = submittedGroundedText,
@@ -7631,6 +7803,9 @@ extension DialogEngineManager {
                providerPCMDrain.played(data, replyID: reply, generation: callbackContext.engineGeneration),
                emitDelegatedPlaybackProgress(.audioFinished(replyID: reply), callbackContext: callbackContext) {
                 recordNativeLiveDiagnostic(event: "playerPCMDrained", reason: "decodedPlayerSamplesVerified")
+                if providerPCMDrain.postSynthesisTailPackets > 0 {
+                    DDLogInfo("[DialogEngine] playerPCMDrained merged post-synthesis tail packets=\(providerPCMDrain.postSynthesisTailPackets) samples=\(providerPCMDrain.postSynthesisTailSamples)")
+                }
                 delegatedClientTTSReplyIDs.remove(reply)
                 resetDelegatedClientPlaybackState()
                 isAISpeaking = false
@@ -7740,6 +7915,19 @@ extension DialogEngineManager {
 
         case SEPlayerFinishPlayAudio:
             if isProviderOwnedLive, providerPCMDrain.didDrain { return }
+            // Once this reply exposes decoder PCM, only the existing full-stream
+            // sample/hash/silence verifier can certify its audible completion.
+            // Keep the reply bound so same-answer decoder tails remain observable.
+            // Before any decoder packet arrives, keep the player-only compatibility
+            // path only after synthesis has ended and real audible player output
+            // was observed on an uncorrupted stream.
+            if isRetrievalFirstLive,
+               providerPCMDrain.receivedDecoderData
+                || providerPCMDrain.invalid
+                || !providerPCMDrain.synthesisEnded
+                || providerPCMDrain.playedSamples == 0 {
+                return
+            }
             guard config.enablePlayer else {
                 print("[DialogEngine] skipped Fire player finish; Tencent owns audible playback")
                 return
@@ -7856,7 +8044,10 @@ extension DialogEngineManager {
             // 开场白由 SEEventSessionStarted → sendGreetingIfNeeded() 统一发送，此处不重复
 
         case SEEngineStop:
-            print("[DialogEngine] 引擎已停止 (SEEngineStop)")
+            if isRetrievalFirstLive, !isEnding, pendingTextReplyPlayback == nil,
+               finishProviderOperation(callbackContext) {
+                reportInterruptedLiveTransport(callbackContext, code: Int(type.rawValue))
+            }
 
         case SEEngineError:
             let msg = parseErrorMessage(from: data)
@@ -7884,6 +8075,16 @@ extension DialogEngineManager {
                 ),
                 stopsProviderSession: true
             ) {
+                return
+            }
+            // An idle recognizer can report only engineError. Leaving it
+            // marked active makes configure reject the user's next connection.
+            // Delegated playback, farewell and text-only errors return above.
+            if isRetrievalFirstLive, !isEnding,
+               providerSessionOperationId == callbackContext.dialogOperationId {
+                guard finishProviderOperation(callbackContext) else { return }
+                _ = engine?.send(SEDirectiveSyncStopEngine)
+                reportInterruptedLiveTransport(callbackContext, code: Int(type.rawValue))
                 return
             }
             deliverProviderCallback(callbackContext) { _, delegate in
