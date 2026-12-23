@@ -92,9 +92,28 @@ struct OwnerTruthFormalMemoryVersion: Equatable, Sendable, Identifiable {
         return "summary"
     }
 
-    func content(replacingEditableText value: String) -> [String: OwnerTruthJSONValue] {
+    func content(replacingEditableText value: String,
+                 editedFacets: [OwnerTruthMemoryFacetKind: String] = [:]) -> [String: OwnerTruthJSONValue] {
         var replacement = content
         replacement[editableTextKey] = .string(value)
+        if !editedFacets.isEmpty,
+           case .available(let facets) = OwnerTruthMemoryFacetsState.resolve(
+               contentSchemaVersion: contentSchemaVersion, content: content) {
+            var changes: [OwnerTruthMemoryFacetKind: [String]] = [:]
+            for (kind, input) in editedFacets {
+                let existing = facets.values(for: kind).map(\.value)
+                guard input != existing.joined(separator: "、") else { continue }
+                let values = input.components(separatedBy: CharacterSet(charactersIn: ",，、\n"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if values != existing { changes[kind] = values }
+            }
+            if !changes.isEmpty {
+                replacement["changedFacetKeys"] = .array(changes.keys.map(\.rawValue)
+                    .sorted().map(OwnerTruthJSONValue.string))
+                replacement["facets"] = facets.ownerCorrectedJSONValue(valuesByKind: changes,
+                    markOverallOwnerConfirmed: false)
+            }
+        }
         return replacement
     }
 
@@ -779,6 +798,30 @@ struct OwnerTruthFormalMemoryRevisionCommand: Equatable, Sendable {
     let contentSchemaVersion: String
     let correctedContent: [String: OwnerTruthJSONValue]
     let reasonCode: String
+    private(set) var previewID: UUID?
+    private(set) var previewHash: String?
+    private(set) var memoryRevision: Int?
+    private(set) var resultHash: String?
+
+    func bindingPreview(_ response: [String: Any], vault: OwnerTruthVaultID, memory: OwnerTruthRecordID) throws -> Self {
+        guard response["vaultId"] as? String == vault.rawValue,
+              OwnerTruthFormalMemoryContract.recordID(response["memoryId"]) == memory,
+              response["commandId"] as? String == commandID,
+              response["expectedVersion"] as? Int == expectedVersion,
+              response["expectedContentHash"] as? String == expectedContentHash,
+              let changeID = OwnerTruthFormalMemoryContract.recordID(response["expectedChangeSetId"]),
+              let hash = OwnerTruthFormalMemoryContract.sha256(response["expectedProposalHash"]),
+              let revision = OwnerTruthFormalMemoryContract.nonNegativeInt(response["expectedMemoryRevision"]),
+              let contentHash = OwnerTruthFormalMemoryContract.sha256(response["resultHash"]) else {
+            throw OwnerTruthFormalMemoryContractError.invalidRevision("预览内容或版本不匹配")
+        }
+        var copy = self
+        copy.previewID = changeID.rawValue
+        copy.previewHash = hash
+        copy.memoryRevision = revision
+        copy.resultHash = contentHash
+        return copy
+    }
 
     init(
         commandID: String = UUID().uuidString.lowercased(),
@@ -810,7 +853,7 @@ struct OwnerTruthFormalMemoryRevisionCommand: Equatable, Sendable {
     }
 
     var backendPayload: [String: Any] {
-        [
+        var payload: [String: Any] = [
             "commandId": commandID,
             "expectedVersion": expectedVersion,
             "expectedContentHash": expectedContentHash,
@@ -820,6 +863,12 @@ struct OwnerTruthFormalMemoryRevisionCommand: Equatable, Sendable {
             "secondConfirmation": true,
             "reasonCode": reasonCode,
         ]
+        if let previewID, let previewHash, let memoryRevision {
+            payload["expectedChangeSetId"] = previewID.uuidString.lowercased()
+            payload["expectedProposalHash"] = previewHash
+            payload["expectedMemoryRevision"] = memoryRevision
+        }
+        return payload
     }
 }
 
@@ -1014,6 +1063,12 @@ protocol OwnerTruthFormalMemoryClient: AnyObject {
         readContext: OwnerTruthReadContext,
         completion: @escaping (OwnerTruthReadOutcome<OwnerTruthFormalMemoryDetail>) -> Void
     ) -> OwnerTruthReadHandle
+
+    func previewOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID,
+        command: OwnerTruthFormalMemoryRevisionCommand,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    )
 
     func reviseOwnerTruthFormalMemory(
         vaultID: OwnerTruthVaultID,

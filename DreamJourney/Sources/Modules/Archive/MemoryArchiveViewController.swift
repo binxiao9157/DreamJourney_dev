@@ -7256,7 +7256,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             isSubmitting = false
         }
         let groupRecoveryState = useCase.groupPendingRecoveryState
-        let protectsReviewWrites = groupRecoveryState.protectsReviewWrites
+        let protectsReviewWrites = groupRecoveryState.protectsReviewWrites && groupRecoveryState != .unresolved
         tableView.isUserInteractionEnabled = !isSubmitting && !protectsReviewWrites
         pruneBatchSelection()
         pruneRelatedGroupSelection()
@@ -7278,6 +7278,23 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         formalMemoryNoticeLabel.isHidden = formalMemoryNotice == nil
         emptyStateLabel.text = emptyText(for: state)
         emptyStateLabel.isHidden = !themes.isEmpty || emptyStateLabel.text == nil
+        if useCase.hasPreviousPage || useCase.hasNextPage {
+            let footer = UIStackView(frame: CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 48))
+            footer.distribution = .fillEqually
+            for forward in [false, true] {
+                let button = UIButton(type: .system)
+                button.setTitle(forward ? "下一页" : "上一页", for: .normal)
+                button.isEnabled = (forward ? useCase.hasNextPage : useCase.hasPreviousPage)
+                    && !isSelectingBatch && !isSelectingRelatedGroup && state.phase != .loading
+                button.addAction(UIAction { [weak self] _ in
+                    self?.useCase.changePage(forward: forward)
+                }, for: .touchUpInside)
+                footer.addArrangedSubview(button)
+            }
+            tableView.tableFooterView = footer
+        } else {
+            tableView.tableFooterView = nil
+        }
         tableView.reloadData()
         restoreBatchSelection()
         PrivacySafeDiagnostics.log(
@@ -7436,6 +7453,8 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             return "暂时无法确认本条提交结果；系统只会核实原命令，不会重复提交"
         case .reviewResultInconsistent:
             return "审核结果与本次预览不一致，已停止写入并保留待核实状态"
+        case .noPersonalFact:
+            return "已处理，未新增记忆"
         case .candidateAccepted:
             return "已确认并生成记忆版本"
         case .candidateCorrected:
@@ -8170,7 +8189,15 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
                 controller.showReviewSubmissionFailure(self.noticeText(notice))
             case .failed(let notice), .notSent(let notice), .serverRejected(let notice):
                 controller.setReviewSubmissionInFlight(false)
-                controller.showReviewSubmissionFailure(self.noticeText(notice))
+                if notice == .candidateVersionChanged || notice == .candidateSourceInactive {
+                    controller.showReviewSubmissionFailure(self.noticeText(notice)) { [weak self, weak controller] in
+                        guard let self, self.reviewContextGeneration == generation else { return }
+                        controller?.navigationController?.popViewController(animated: true)
+                        self.useCase.send(.refresh)
+                    }
+                } else {
+                    controller.showReviewSubmissionFailure(self.noticeText(notice))
+                }
             }
         }
         #if UI_QA_SIMULATOR && targetEnvironment(simulator)
@@ -8474,6 +8501,9 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
     private let draftStore: OwnerTruthCandidateEditDraftStore
     private var editDraft: OwnerTruthCandidateEditDraftStore.Draft?
     private var draftReadFailed = false
+    private var editDirty = false
+    private var submittedDraft: OwnerTruthCandidateEditDraftStore.Draft?
+    private var draftSave: DispatchWorkItem?
     private let item: OwnerTruthCandidateInboxItemViewState
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -8575,6 +8605,8 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
 
     func beginReviewSubmission() -> Bool {
         guard !reviewSubmissionInFlight, !reviewOutcomeUnknown else { return false }
+        guard !editDirty, !draftReadFailed, draftStillMatches() else { return false }
+        submittedDraft = editDraft
         setReviewSubmissionInFlight(true)
         return true
     }
@@ -8593,6 +8625,7 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
             "owner-truth-candidate-detail-correct",
             "owner-truth-candidate-detail-reject",
         ] {
+            let enabled = enabled && (identifier.hasSuffix("-correct") || !hasLocalChanges)
             descendantView(in: view, accessibilityIdentifier: identifier)?.isUserInteractionEnabled = enabled
             (descendantView(in: view, accessibilityIdentifier: identifier) as? UIControl)?.isEnabled = enabled
         }
@@ -8611,14 +8644,24 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         return nil
     }
 
-    func showReviewSubmissionFailure(_ message: String?) {
+    func showReviewSubmissionFailure(_ message: String?, reload: (() -> Void)? = nil) {
         guard presentedViewController == nil else { return }
         let alert = UIAlertController(
             title: "本条尚未完成提交",
             message: message ?? "请核对当前候选状态后再试。",
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "继续核对", style: .default))
+        if let reload {
+            correctionPreviewGeneration &+= 1
+            setReviewWriteActionsEnabled(false)
+            alert.addAction(UIAlertAction(title: "重新载入", style: .default) { [weak self] _ in
+                self?.flushDraft()
+                guard self?.editDirty == false else { return }
+                reload()
+            })
+        } else {
+            alert.addAction(UIAlertAction(title: "继续核对", style: .default))
+        }
         present(alert, animated: true)
     }
 
@@ -8629,6 +8672,15 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         configureLayout()
         configureContent()
         restoreEditDraft()
+        if hasLocalChanges { setReviewWriteActionsEnabled(true) }
+        NotificationCenter.default.addObserver(self, selector: #selector(flushDraft),
+            name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        flushDraft()
+        if isMovingFromParent || isBeingDismissed { correctionPreviewGeneration &+= 1 }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -9148,12 +9200,39 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
 
     func textViewDidChange(_ textView: UITextView) {
         guard textView === correctionTextView else { return }
+        editDraftChanged()
+    }
+
+    private var hasLocalChanges: Bool { editDirty || editDraft != nil || draftReadFailed }
+
+    private func draftStillMatches() -> Bool {
+        guard let lease = draftAccountLease else { return true }
+        guard draftLeaseIsValid(lease) else { return false }
+        do {
+            return try draftStore.load(candidateID: item.id.rawValue.uuidString, for: lease) == editDraft
+        } catch { return false }
+    }
+
+    @objc private func editDraftChanged() {
+        correctionPreviewGeneration &+= 1
+        editDirty = true
+        setReviewWriteActionsEnabled(!reviewSubmissionInFlight && !reviewOutcomeUnknown)
+        draftSave?.cancel()
+        guard correctionTextView.markedTextRange == nil else { return }
+        if editDraft == nil { flushDraft(); return }
+        let task = DispatchWorkItem { [weak self] in self?.flushDraft() }
+        draftSave = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: task)
+    }
+
+    @objc private func flushDraft() {
+        guard editDirty, correctionTextView.markedTextRange == nil,
+              !facetTextFields.values.contains(where: { $0.markedTextRange != nil }) else { return }
         persistEditDraft()
     }
 
-    @objc private func editDraftChanged() { persistEditDraft() }
-
     private func persistEditDraft() {
+        guard draftAccountLease != nil else { editDirty = false; return }
         guard !draftReadFailed, let lease = draftAccountLease,
               draftLeaseIsValid(lease) else { return }
         do {
@@ -9163,8 +9242,11 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
                 primaryValue: correctionTextView.text ?? "",
                 facetValues: Dictionary(uniqueKeysWithValues: facetTextFields.map { ($0.key.rawValue, $0.value.text ?? "") }),
                 expectedEditRevision: editDraft?.editRevision ?? 0, for: lease)
+            editDirty = false
+            correctionErrorLabel.isHidden = true
         } catch {
-            correctionErrorLabel.text = "本次编辑尚未保存到手机，请保留页面后重试。"
+            editDirty = true
+            correctionErrorLabel.text = "尚未保存，请检查单条是否超过 4000 字，缩短内容或稍后重试。"
             correctionErrorLabel.isHidden = false
         }
     }
@@ -9184,18 +9266,25 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         }
     }
 
-    func reviewDidCommit() { _ = discardEditDraft() }
+    func reviewDidCommit() {
+        guard let lease = draftAccountLease, let submittedDraft, submittedDraft == editDraft,
+              !editDirty, draftLeaseIsValid(lease) else { return }
+        try? draftStore.discardReviewedLiveDraft(submittedDraft, for: lease)
+    }
 
     @objc private func showCorrectionTapped() {
         correctionCard.isHidden = false
         correctionErrorLabel.isHidden = true
-        persistEditDraft()
+        setReviewWriteActionsEnabled(true)
         correctionTextView.becomeFirstResponder()
         scrollView.scrollRectToVisible(correctionCard.frame.insetBy(dx: 0, dy: -20), animated: true)
     }
 
     @objc private func cancelCorrectionTapped() {
         guard discardEditDraft() else { return }
+        draftSave?.cancel()
+        editDirty = false
+        setReviewWriteActionsEnabled(!reviewSubmissionInFlight && !reviewOutcomeUnknown)
         correctionPreviewGeneration &+= 1
         correctionTextView.text = item.primaryValue
         if case .available(let facets) = item.facetsState {
@@ -9218,6 +9307,12 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
             return
         }
         view.endEditing(true)
+        flushDraft()
+        guard !editDirty, !draftReadFailed, draftStillMatches() else {
+            correctionErrorLabel.text = "当前编辑未保存或已有新稿，请核对后再提交。"
+            correctionErrorLabel.isHidden = false
+            return
+        }
         let correctedFacetValues: [OwnerTruthMemoryFacetKind: [String]]?
         if case .available(let facets) = item.facetsState {
             let changedValues = OwnerTruthMemoryFacetKind.allCases.compactMap { kind -> (
@@ -9301,10 +9396,14 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
         correctedValue: String,
         correctedFacetValues: [OwnerTruthMemoryFacetKind: [String]]?
     ) {
+        let generation = correctionPreviewGeneration
+        let reviewed = editDraft
         presentCorrectionPreviewForUIQA(
             verifiedPreview.proposal,
             onConfirm: { [weak self] in
-                self?.onCorrect?(correctedValue, correctedFacetValues, verifiedPreview)
+                guard let self, self.correctionPreviewGeneration == generation,
+                      self.editDraft == reviewed, !self.editDirty, self.draftStillMatches() else { return }
+                self.onCorrect?(correctedValue, correctedFacetValues, verifiedPreview)
             }
         )
     }
@@ -9352,6 +9451,7 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
     }
 
     @objc private func acceptTapped() {
+        guard !hasLocalChanges else { return }
         presentConfirmation(
             title: "确认纳入正式记忆",
             message: "确认后会保存到正式记忆。",
@@ -9360,6 +9460,7 @@ final class OwnerTruthCandidateDetailViewController: UIViewController, UITextVie
     }
 
     @objc private func rejectTapped() {
+        guard !hasLocalChanges else { return }
         presentConfirmation(
             title: "拒绝候选记忆",
             message: "拒绝结果会保留在审核记录中，但不会进入正式记忆或回响。",
@@ -21077,6 +21178,7 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
     private var presentedCommandID: String?
     private var unresolved = false
     private var staleDraft = false
+    private var draftNotSaved = false
     var onCompleted: (() -> Void)?
     var onVerifiedCompletion: ((OwnerTruthMemoryChangeSetGroupPendingResultRecord,
         OwnerTruthMemoryChangeSetGroupCommitResult) -> Void)?
@@ -21178,7 +21280,7 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
     }
     private func updateControls() {
         let allowed = runtime.validate(lease, at: .commit).allowed && !busy && !unresolved && !staleDraft && !retiredAfterCredentialRotation
-        confirmButton.isEnabled = allowed; rejectButton.isEnabled = allowed; editButton.isEnabled = allowed
+        confirmButton.isEnabled = allowed && !draftNotSaved; rejectButton.isEnabled = allowed && !draftNotSaved; editButton.isEnabled = allowed
         fields.values.forEach { $0.isEditable = allowed }
     }
     @objc private func toggleEdit() {
@@ -21235,18 +21337,26 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
     func textViewDidChange(_ textView: UITextView) {
         guard !staleDraft, !busy, runtime.validate(lease, at: .commit).allowed,
               !OwnerTruthLiveConfirmationGate.isEnabled || !unresolved else { return }
+        previewGeneration &+= 1
+        guard textView.markedTextRange == nil else { draftNotSaved = true; updateControls(); return }
         do {
-            let data = try JSONEncoder().encode(editedValues())
+            let edits = editedValues()
+            guard edits.values.allSatisfy({ $0.count <= 4_000 }) else {
+                draftNotSaved = true; notice.text = "每条最多 4000 字，请缩短后再保存。"; updateControls(); return
+            }
+            let data = try JSONEncoder().encode(edits)
             draft = try drafts.save(candidateID: theme.binding.topicId, baseProposalVersion: theme.binding.version,
                 baseContentHash: theme.binding.proposalHash, primaryValue: String(decoding: data, as: UTF8.self),
                 facetValues: [:], expectedEditRevision: draft?.editRevision ?? 0, for: lease)
+            draftNotSaved = false
+            updateControls()
             notice.text = "编辑已保存，尚未确认。"
-        } catch { staleDraft = true; notice.text = "编辑未能安全保存，请保留页面内容后重新打开。"; updateControls() }
+        } catch { draftNotSaved = true; notice.text = "编辑未保存，请缩短内容或稍后重试。上次成功保存的草稿仍保留。"; updateControls() }
     }
     @objc private func previewAccept() { preview(rejecting: false) }
     @objc private func previewReject() { preview(rejecting: true) }
     private func preview(rejecting: Bool) {
-        guard !busy, !unresolved, !staleDraft, !retiredAfterCredentialRotation, runtime.validate(lease, at: .request).allowed else { return }
+        guard !busy, !unresolved, !staleDraft, !draftNotSaved, !retiredAfterCredentialRotation, runtime.validate(lease, at: .request).allowed else { return }
         if OwnerTruthLiveReviewCoverageGate.isEnabled, !previewAuthorityIsCurrent() {
             notice.text = "当前核对身份或页面状态已变化，请返回后重新打开。"; return
         }
@@ -21392,6 +21502,10 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
             busy = false; notice.text = "本次核对未允许这项操作，请重新选择。"; updateControls(); return
         }
         let reviewedDraft = draft
+        guard !draftNotSaved, (rejecting || edits == editedValues()),
+              (try? drafts.load(candidateID: theme.binding.topicId, for: lease)) == reviewedDraft else {
+            busy = false; notice.text = "编辑已变化，请重新预览。"; updateControls(); return
+        }
         let record = OwnerTruthMemoryChangeSetGroupPendingResultRecord(accountLease: lease,
             vaultID: vault, commandID: commandID, proposal: proposal)
         do {
@@ -21431,6 +21545,11 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
                 var removedOriginal = false
                 var sameScopeRotatedVerifiedRejection = false
                 var checkedOutcome = outcome
+                if case .serverRejected(let error) = outcome,
+                   case .backendError(_, let context)? = error as? DreamJourneyBackendClient.ClientError,
+                   context.liveThemeRejection == .themeVersionChanged, context.rejectedThemeCommandID != commandID {
+                    checkedOutcome = .outcomeUnknown(error)
+                }
                 if OwnerTruthLiveConfirmationGate.isEnabled,
                    OwnerTruthLiveConfirmationContract.requiresOriginalDecisionLookup(outcome),
                    case .serverRejected(let error) = outcome {
@@ -21443,7 +21562,7 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
                        case .backendError(let status, let context)? = error as? DreamJourneyBackendClient.ClientError,
                        status == 409, let rejection = context.liveThemeRejection {
                         switch rejection {
-                        case .themeReviewCoverageChanged, .themeLateOwnerTurnUnverifiable:
+                        case .themeReviewCoverageChanged, .themeLateOwnerTurnUnverifiable, .themeVersionChanged:
                             sameScopeRotatedVerifiedRejection = true
                         }
                     }
@@ -21502,7 +21621,9 @@ final class OwnerTruthLiveThemeDetailViewController: UIViewController, UITextVie
                             guard self.canFinishVerifiedConfirmation() else {
                                 self.notice.text = "账号状态已更新，请返回列表。"; self.updateControls(); return
                             }
-                            let resultText = rejecting ? "已确认不保存。" : "已保存到正式记忆。"
+                            let resultText = rejecting ? "已确认不保存。" :
+                                (commit.members.allSatisfy { $0.activationOutcome == .notApplicable }
+                                 ? "已处理，未新增记忆。" : "已保存到正式记忆。")
                             switch cleanup {
                             case .cleared:
                                 self.notice.text = resultText

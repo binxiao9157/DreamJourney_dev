@@ -1718,6 +1718,7 @@ struct OwnerTruthCandidateInbox: Codable, Equatable, Sendable {
 
     let vaultID: OwnerTruthVaultID
     let candidates: [OwnerTruthCandidateInboxItem]
+    let nextAfter: OwnerTruthRecordID?
     /// Optional during the additive server rollout. When present it is sent
     /// back on a review write so the server can reject a stale formal-memory
     /// snapshot instead of silently applying an unrelated change.
@@ -1733,6 +1734,15 @@ struct OwnerTruthCandidateInbox: Codable, Equatable, Sendable {
         vaultID = expectedVaultID
         candidates = try candidateObjects.map {
             try OwnerTruthCandidateInboxItem(backendJSONObject: $0, vaultID: expectedVaultID)
+        }
+        if let cursor = object["nextAfter"], !(cursor is NSNull) {
+            guard let id = OwnerTruthCandidateEvidenceReference.recordID(cursor),
+                  id == candidates.last?.id else {
+                throw OwnerTruthRemoteContractError.invalidInbox("Cursor does not match the last Candidate")
+            }
+            nextAfter = id
+        } else {
+            nextAfter = nil
         }
         if let rawRevision = object["memoryRevision"], !(rawRevision is NSNull) {
             guard let revision = rawRevision as? Int, revision >= 0 else {
@@ -2531,7 +2541,13 @@ struct OwnerTruthMemoryChangeSetGroupCommitMember: Equatable, Sendable, Identifi
             field: "memoryVersionId"
         )
         let memoryVersion = try Self.optionalPositiveInt(object["memoryVersion"], field: "memoryVersion")
-        if decision == .accepted || decision == .corrected {
+        let noFact = object["changeSetOperation"] as? String == "noPersonalFact"
+        if noFact {
+            guard decision == .accepted, activationOutcome == .notApplicable,
+                  memoryID == nil, memoryVersionID == nil, memoryVersion == nil else {
+                throw OwnerTruthRemoteContractError.invalidDecision("Invalid empty activation")
+            }
+        } else if decision == .accepted || decision == .corrected {
             guard activationOutcome != .notApplicable,
                   memoryID != nil,
                   memoryVersionID != nil,
@@ -2772,6 +2788,13 @@ struct OwnerTruthCandidateDecisionResult: Codable, Equatable, Sendable {
         } else {
             memoryRevision = nil
         }
+        if activationObject["changeSetOperation"] as? String == "noPersonalFact" {
+            guard decision == .accepted, activationOutcome == .notApplicable,
+                  memoryID == nil, memoryVersionID == nil, contentHash == nil,
+                  activationObject["memoryVersion"] == nil || activationObject["memoryVersion"] is NSNull else {
+                throw OwnerTruthRemoteContractError.invalidDecision("Inconsistent noPersonalFact result")
+            }
+        } else {
         switch decision {
         case .accepted, .corrected:
             guard activationOutcome != .notApplicable,
@@ -2788,6 +2811,7 @@ struct OwnerTruthCandidateDecisionResult: Codable, Equatable, Sendable {
             }
         case .pending:
             throw OwnerTruthRemoteContractError.invalidDecision("pending is not a terminal review result")
+        }
         }
 
         self.outcome = outcome
@@ -4270,6 +4294,19 @@ enum OwnerTruthCandidateReviewQAGate {
 }
 
 struct OwnerTruthCandidateInboxReadContext: Equatable, Sendable {
+    struct Page: Equatable, Sendable {
+        let after: OwnerTruthRecordID?
+        let sourceID: OwnerTruthRecordID?
+
+        var query: String {
+            var fields = ["limit=10"]
+            if let sourceID { fields.append("sourceId=" + sourceID.rawValue.uuidString.lowercased()) }
+            if let after { fields.append("after=" + after.rawValue.uuidString.lowercased()) }
+            return "?" + fields.joined(separator: "&")
+        }
+    }
+
+    var page: Page?
     let traceID: String
     let attempt: Int
     let intentStartedAt: Date
@@ -4297,15 +4334,11 @@ struct OwnerTruthCandidateInboxReadContext: Equatable, Sendable {
     }
 
     var nextAttempt: OwnerTruthCandidateInboxReadContext {
-        OwnerTruthCandidateInboxReadContext(
-            traceID: traceID,
-            attempt: attempt + 1,
-            intentStartedAt: intentStartedAt,
-            deadline: deadline,
-            candidateGETCount: candidateGETCount,
-            policyFetchCount: policyFetchCount,
-            authRecoveryCount: authRecoveryCount
-        )
+        var next = OwnerTruthCandidateInboxReadContext(
+            traceID: traceID, attempt: attempt + 1, intentStartedAt: intentStartedAt, deadline: deadline,
+            candidateGETCount: candidateGETCount, policyFetchCount: policyFetchCount, authRecoveryCount: authRecoveryCount)
+        next.page = page
+        return next
     }
 }
 
@@ -9681,6 +9714,8 @@ struct OwnerTruthLiveDeliveryStatus: Equatable, Sendable {
     let deliveries: [OwnerTruthLiveDeliveryStatusItem]
     let operations: [OwnerTruthLiveDeliveryOperation]
 
+    let recovery: OwnerTruthLiveRecoveryProgress?
+
     init(
         backendJSONObject object: [String: Any],
         expectedVaultID: OwnerTruthVaultID,
@@ -9836,6 +9871,10 @@ struct OwnerTruthLiveDeliveryStatus: Equatable, Sendable {
         self.nextFromClientSequence = nextFromClientSequence
         deliveries = parsedDeliveries
         operations = parsedOperations
+        recovery = try (object["recovery"] as? [String: Any]).map {
+            try OwnerTruthLiveRecoveryProgress(backendJSONObject: $0, expectedSessionID: expectedSessionID,
+                                               expectedGeneration: 1)
+        }
     }
 
     private static func iso8601Date(_ value: String) -> Date? {
@@ -9885,9 +9924,8 @@ struct OwnerTruthLiveDeliveryStatus: Equatable, Sendable {
     func confirmedStartedReceipt(
         for command: OwnerTruthInterviewNaturalInputStartCommand
     ) -> OwnerTruthInterviewNaturalInputReceipt? {
-        guard confirms(command) else { return nil }
-        return try? OwnerTruthInterviewNaturalInputReceipt(
-            backendJSONObject: [
+        guard confirms(command), recovery?.protocol == command.recoveryProtocol else { return nil }
+        var payload: [String: Any] = [
                 "schemaVersion": OwnerTruthInterviewNaturalInputReceipt.schemaVersion,
                 "vaultId": vaultID.rawValue,
                 "receipt": [
@@ -9901,9 +9939,13 @@ struct OwnerTruthLiveDeliveryStatus: Equatable, Sendable {
                     "continuousClientSequence": continuousClientSequence,
                     "authorityEpoch": authorityEpoch,
                 ],
-            ],
-            expectedVaultID: vaultID
-        )
+        ]
+        if let recovery {
+            guard let data = try? JSONEncoder().encode(recovery),
+                  let value = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            payload["recovery"] = value
+        }
+        return try? OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: payload, expectedVaultID: vaultID)
     }
 
     func confirms(_ command: OwnerTruthInterviewEndCommand) -> Bool {
@@ -15763,10 +15805,12 @@ final class OwnerTruthInterviewNaturalInputUseCase {
         didClassifyStartCommand(command, state)
     }
 
-    func bindReadOnlyVerifiedStart(_ receipt: OwnerTruthInterviewNaturalInputReceipt) {
+    @discardableResult
+    func bindReadOnlyVerifiedStart(_ receipt: OwnerTruthInterviewNaturalInputReceipt) -> Bool {
         guard let command = preparedStartCommand,
               receipt.matches(command),
-              accountLeaseRuntime.validate(accountLease, at: .commit).allowed else { return }
+              receipt.recoveryProgress?.protocol == command.recoveryProtocol,
+              accountLeaseRuntime.validate(accountLease, at: .commit).allowed else { return false }
         operationGeneration &+= 1
         classifyStartCommand(command, as: .committed)
         viewState = OwnerTruthInterviewNaturalInputViewState(
@@ -15778,6 +15822,7 @@ final class OwnerTruthInterviewNaturalInputUseCase {
         if let vaultID {
             refreshContinuation(vaultID: vaultID, receipt: receipt)
         }
+        return true
     }
 
     func bindRecoverySession(_ progress: OwnerTruthLiveRecoveryProgress) -> Bool {
@@ -16827,6 +16872,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
     func markStartDispatchState(
         _ state: OwnerTruthInterviewLiveStartDispatchState,
         command: OwnerTruthInterviewNaturalInputStartCommand,
+        recovery: OwnerTruthLiveRecoveryProgress? = nil,
         for accountLease: AccountLease,
         productSessionID: String
     ) throws -> OwnerTruthInterviewLiveTurnOutboxSnapshot {
@@ -16860,6 +16906,15 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             }
             guard allowed else {
                 throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
+            }
+            if let recovery {
+                guard state == .committed, command.recoveryProtocol == recovery.protocol,
+                      command.sessionID.rawValue == recovery.sessionId, recovery.generation == 1,
+                      recovery.version >= (envelope.recoveryProgress?.version ?? 0) else {
+                    throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
+                }
+                envelope.acceptedRecoveryProtocol = recovery.protocol
+                envelope.recoveryProgress = recovery
             }
             envelope.startDispatchState = state
             envelope.updatedAt = now()
@@ -17341,6 +17396,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             var envelope = try read(from: url, accountLease: accountLease, productSessionID: normalized)
             guard envelope.acceptedRecoveryProtocol == "live-recovery-v1",
                   let index = envelope.pendingTurns.firstIndex(where: { $0.delivery.messageID == messageID }),
+                  index == 0,
                   let command = envelope.pendingTurns[index].frozenAppendCommand,
                   envelope.pendingTurns[index].frozenPayloadHash == command.canonicalPayloadHash,
                   envelope.pendingTurns[index].dispatchState == .outcomeUnknown,
@@ -17404,6 +17460,12 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
                 productSessionID: normalizedProductSessionID
             )
             envelope.pendingTurns.removeAll { $0.delivery.messageID == messageID }
+            if envelope.pendingTurns.isEmpty {
+                envelope.recoveryReplayDeadline = nil
+                envelope.recoveryReplayNotBefore = nil
+                envelope.recoveryReplayCycleID = nil
+                envelope.recoveryReplayCycleCount = nil
+            }
             envelope.updatedAt = now()
             try write(envelope, to: url)
             return Self.snapshot(from: envelope)
@@ -17584,27 +17646,44 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         }.first?.1
     }
 
+    struct ScanResult {
+        let snapshots: [OwnerTruthInterviewLiveTurnOutboxSnapshot]
+        let unreadable: Int
+        let invalid: Int
+        var isComplete: Bool { unreadable == 0 && invalid == 0 }
+    }
+
     func snapshots(for accountLease: AccountLease) -> [OwnerTruthInterviewLiveTurnOutboxSnapshot] {
+        scan(for: accountLease).snapshots
+    }
+
+    func scan(for accountLease: AccountLease) -> ScanResult {
         lock.lock()
         defer { lock.unlock() }
-        let directory = scopeDirectoryURL(accountLease: accountLease)
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+        let urls: [URL]
+        do {
+            urls = try fileManager.contentsOfDirectory(at: scopeDirectoryURL(accountLease: accountLease),
+                includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        } catch {
+            let absent = (error as? CocoaError)?.code == .fileReadNoSuchFile
+            return ScanResult(snapshots: [], unreadable: absent ? 0 : 1, invalid: 0)
         }
-        return urls.compactMap { url in
-            guard let data = try? Data(contentsOf: url),
-                  let envelope = try? Self.decoder().decode(Envelope.self, from: data),
+        var unreadable = 0, invalid = 0
+        var snapshots: [OwnerTruthInterviewLiveTurnOutboxSnapshot] = []
+        for url in urls {
+            guard let data = try? Data(contentsOf: url) else { unreadable += 1; continue }
+            guard let envelope = try? Self.decoder().decode(Envelope.self, from: data),
                   envelope.schemaVersion == Self.schemaVersion,
                   envelope.scopeDigest == Self.scopeDigest(for: accountLease),
+                  url.lastPathComponent == fileURL(accountLease: accountLease, productSessionID: envelope.productSessionID).lastPathComponent,
                   measured("readValidation", { Self.isValid(envelope) }) else {
-                return nil
+                invalid += 1
+                continue
             }
-            return Self.snapshot(from: envelope)
-        }.sorted { $0.productSessionID < $1.productSessionID }
+            snapshots.append(Self.snapshot(from: envelope))
+        }
+        return ScanResult(snapshots: snapshots.sorted { $0.productSessionID < $1.productSessionID },
+                          unreadable: unreadable, invalid: invalid)
     }
 
     private func existingOrNewEnvelope(
@@ -19199,6 +19278,7 @@ enum OwnerTruthCandidateInboxNotice: Equatable, Sendable {
     case reviewOutcomeUnknown
     case reviewResultInconsistent
     case candidateAccepted
+    case noPersonalFact
     case candidateCorrected
     case candidateRejected
     case batchAccepted(count: Int)
@@ -19448,7 +19528,7 @@ enum OwnerTruthLiveConfirmationContract {
               result.members.map(\.candidateID.rawValue) == binding.candidateIDs,
               result.members.map(\.decision.rawValue) == binding.terminalDecisions,
               result.members.allSatisfy({ member in
-                  if member.decision == .rejected {
+                  if member.decision == .rejected || (member.decision == .accepted && member.activationOutcome == .notApplicable) {
                       return member.activationOutcome == .notApplicable && member.memoryID == nil
                           && member.memoryVersionID == nil && member.memoryVersion == nil
                   }
@@ -19638,14 +19718,29 @@ extension OwnerTruthCandidateReviewPendingResultStoring {
 enum OwnerTruthLiveConfirmationPendingAccess {
     private static let lock = NSLock()
 
+    static func reserve(_ record: OwnerTruthCandidateReviewPendingResultRecord,
+        in store: OwnerTruthCandidateReviewPendingResultStoring) throws {
+        lock.lock(); defer { lock.unlock() }
+        try check([record.candidateID], subject: record.subjectID, vault: record.vaultID, store: store, commandID: record.commandID)
+        try store.upsert(record)
+    }
+
     static func reserve(_ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord,
         in store: OwnerTruthCandidateReviewPendingResultStoring) throws {
         lock.lock(); defer { lock.unlock() }
-        guard try store.groupRecords(subjectID: record.subjectID, vaultID: record.vaultID).isEmpty,
-              try store.records(subjectID: record.subjectID, vaultID: record.vaultID).isEmpty else {
+        try check(Set(record.binding.candidateIDs), subject: record.subjectID, vault: record.vaultID, store: store, commandID: record.commandID)
+        try store.upsertGroup(record)
+    }
+
+    static func check(_ ids: Set<UUID>, subject: String, vault: String,
+                      store: OwnerTruthCandidateReviewPendingResultStoring, commandID: String? = nil) throws {
+        guard try store.groupRecords(subjectID: subject, vaultID: vault).allSatisfy({
+            $0.commandID != commandID && ids.isDisjoint(with: $0.binding.candidateIDs)
+        }), try store.records(subjectID: subject, vaultID: vault).allSatisfy({
+            $0.commandID != commandID && !ids.contains($0.candidateID)
+        }) else {
             throw OwnerTruthRemoteContractError.invalidCommand("Another review is unresolved")
         }
-        try store.upsertGroup(record)
     }
 
     @discardableResult
@@ -20097,6 +20192,9 @@ final class OwnerTruthCandidateRelatedGroupReviewUseCase {
         activePreviewRequestIDs.insert(requestID)
         do {
             let command = try makePreviewCommand(instructions: instructions)
+            try OwnerTruthLiveConfirmationPendingAccess.check(
+                Set(command.selections.map(\.candidateID.rawValue)), subject: accountLease.subjectId,
+                vault: vaultID.rawValue, store: pendingResultStore)
             client.previewOwnerTruthCandidateChangeSetGroup(
                 vaultID: vaultID,
                 command: command
@@ -20148,7 +20246,7 @@ final class OwnerTruthCandidateRelatedGroupReviewUseCase {
             if let pending = try pendingResultStore.groupRecords(
                 subjectID: accountLease.subjectId,
                 vaultID: accountLease.vaultId
-            ).first {
+            ).first(where: { !Set($0.binding.candidateIDs).isDisjoint(with: proposal.members.map(\.candidateID.rawValue)) }) {
                 verifyPendingResult(pending, proposal: proposal, completion: completion)
                 return
             }
@@ -20194,7 +20292,7 @@ final class OwnerTruthCandidateRelatedGroupReviewUseCase {
                 proposal: proposal
             )
             do {
-                try pendingResultStore.upsertGroup(pendingRecord)
+                try OwnerTruthLiveConfirmationPendingAccess.reserve(pendingRecord, in: pendingResultStore)
             } catch {
                 completion(.failure(OwnerTruthRemoteContractError.invalidCommand(
                     "Related Candidate confirmation ownership is unavailable"
@@ -20461,26 +20559,6 @@ final class OwnerTruthCandidateRelatedGroupReviewUseCase {
             )))
             return nil
         }
-        do {
-            guard try pendingResultStore.records(
-                subjectID: accountLease.subjectId,
-                vaultID: vaultID.rawValue
-            ).isEmpty,
-            try pendingResultStore.groupRecords(
-                subjectID: accountLease.subjectId,
-                vaultID: vaultID.rawValue
-            ).isEmpty else {
-                completion(.failure(OwnerTruthRemoteContractError.invalidCommand(
-                    "A Candidate review result is still being verified"
-                )))
-                return nil
-            }
-        } catch {
-            completion(.failure(OwnerTruthRemoteContractError.invalidCommand(
-                "Candidate review result ownership is unavailable"
-            )))
-            return nil
-        }
         return (vaultID, contextGeneration)
     }
 
@@ -20580,6 +20658,7 @@ final class OwnerTruthCandidateReviewUseCase {
         let subjectID: String
         let vaultID: String
         let commandID: String
+        let refreshInboxIfUnknown: Bool
     }
 
     private enum PendingReviewRecoveryDisposition {
@@ -20611,8 +20690,26 @@ final class OwnerTruthCandidateReviewUseCase {
     private var minimumKnownMemoryRevision: Int?
     private var operationGeneration: UInt = 0
     private var activeInboxRefreshRequestID: UUID?
+    private var pageStarts: [OwnerTruthRecordID] = []
+    private var nextAfter: OwnerTruthRecordID?
+    var hasPreviousPage: Bool { !pageStarts.isEmpty }
+    var hasNextPage: Bool { nextAfter != nil }
+
+    func changePage(forward: Bool) {
+        guard activeInboxRefreshRequestID == nil, activeReviewOperationID == nil,
+              activeResultLookupCommandID == nil, activeGroupResultLookup == nil else { return }
+        if forward {
+            guard let nextAfter else { return }
+            pageStarts.append(nextAfter)
+        } else {
+            guard pageStarts.popLast() != nil else { return }
+        }
+        nextAfter = nil
+        refresh(checkPendingResults: false)
+    }
     private var activeReviewOperationID: UUID?
     private var activeResultLookupCommandID: String?
+    private var lastPendingLookupID: String?
     private var activeGroupResultLookup: GroupPendingLookupIdentity?
     private var hasTrailingInboxRefresh = false
     private var trailingSnapshotBehindRetry = false
@@ -20791,7 +20888,7 @@ final class OwnerTruthCandidateReviewUseCase {
         continuingReadContext: OwnerTruthCandidateInboxReadContext? = nil
     ) {
         if checkPendingResults {
-            switch recoverPendingReviewResultIfNeeded() {
+            switch recoverPendingReviewResultIfNeeded(refreshInboxIfUnknown: true) {
             case .handled:
                 return
             case .requiresFreshInbox, .none:
@@ -20819,7 +20916,8 @@ final class OwnerTruthCandidateReviewUseCase {
         if continuingReadContext == nil {
             snapshotBehindRetryCount = 0
         }
-        let readContext = continuingReadContext ?? inboxReadContextFactory()
+        var readContext = continuingReadContext ?? inboxReadContextFactory()
+        readContext.page = .init(after: pageStarts.last, sourceID: sourceIDFilter)
         inboxReadContext = readContext
         logInboxEvent("inboxRefreshRequested", stage: "intent")
         // Reads may recapture an expired server policy through the bounded
@@ -20875,7 +20973,7 @@ final class OwnerTruthCandidateReviewUseCase {
         }
         if activeResultLookupCommandID != nil
             || activeGroupResultLookup != nil
-            || groupPendingRecoveryState.protectsReviewWrites {
+            || groupPendingRecoveryState == .blocked || requiresFreshInboxAfterGroupResolution {
             finishReviewIntent(
                 candidateID: candidateID,
                 intentID: intentID,
@@ -20895,7 +20993,7 @@ final class OwnerTruthCandidateReviewUseCase {
             if let pending = try pendingResultStore.records(
                 subjectID: accountLease.subjectId,
                 vaultID: vaultID.rawValue
-            ).first {
+            ).first(where: { $0.candidateID == candidateID.rawValue }) {
                 pendingReviewNotice = .reviewOutcomeUnknown
                 transitionFailure(.reviewOutcomeUnknown)
                 finishReviewIntent(
@@ -20909,7 +21007,7 @@ final class OwnerTruthCandidateReviewUseCase {
             guard try pendingResultStore.groupRecords(
                 subjectID: accountLease.subjectId,
                 vaultID: vaultID.rawValue
-            ).isEmpty else {
+            ).allSatisfy({ !$0.binding.candidateIDs.contains(candidateID.rawValue) }) else {
                 pendingReviewNotice = .reviewOutcomeUnknown
                 transitionFailure(.reviewOutcomeUnknown)
                 finishReviewIntent(
@@ -20987,7 +21085,7 @@ final class OwnerTruthCandidateReviewUseCase {
             expectedCorrectedContentHash: verifiedCorrectionPreview?.proposal.candidateContentHash
         )
         do {
-            try pendingResultStore.upsert(pendingRecord)
+            try OwnerTruthLiveConfirmationPendingAccess.reserve(pendingRecord, in: pendingResultStore)
         } catch {
             let notice = OwnerTruthCandidateInboxNotice.reviewLocalPersistenceUnavailable
             transitionFailure(notice)
@@ -21149,17 +21247,8 @@ final class OwnerTruthCandidateReviewUseCase {
     private func submitBatch(candidateIDs: [OwnerTruthRecordID]) {
         guard let vaultID = beginRequestOrFail() else { return }
         do {
-            guard try pendingResultStore.records(
-                subjectID: accountLease.subjectId,
-                vaultID: vaultID.rawValue
-            ).isEmpty,
-            try pendingResultStore.groupRecords(
-                subjectID: accountLease.subjectId,
-                vaultID: vaultID.rawValue
-            ).isEmpty else {
-                transitionFailure(.reviewOutcomeUnknown)
-                return
-            }
+            try OwnerTruthLiveConfirmationPendingAccess.check(Set(candidateIDs.map(\.rawValue)),
+                subject: accountLease.subjectId, vault: vaultID.rawValue, store: pendingResultStore)
         } catch {
             transitionFailure(.reviewResultInconsistent)
             return
@@ -21389,6 +21478,8 @@ final class OwnerTruthCandidateReviewUseCase {
         }
         operationGeneration &+= 1
         accountLease = successor
+        pageStarts.removeAll()
+        nextAfter = nil
         candidatesByID.removeAll()
         orderedCandidateIDs.removeAll()
         batchCommandIDsByCandidateID.removeAll()
@@ -21396,6 +21487,7 @@ final class OwnerTruthCandidateReviewUseCase {
         minimumKnownMemoryRevision = nil
         activeReviewOperationID = nil
         activeResultLookupCommandID = nil
+        lastPendingLookupID = nil
         snapshotBehindRetryCount = 0
         pendingReviewNotice = nil
         onReviewContextInvalidated?(successor)
@@ -21531,6 +21623,8 @@ final class OwnerTruthCandidateReviewUseCase {
                 transitionFailure(.requestFailed)
                 return nil
             }
+            correctedValue["changedFacetKeys"] = .array(correctedFacetValues.keys.map(\.rawValue)
+                .sorted().map(OwnerTruthJSONValue.string))
             correctedValue["facets"] = facets.ownerCorrectedJSONValue(
                 valuesByKind: correctedFacetValues,
                 markOverallOwnerConfirmed: candidate.contentSchemaVersion != "owner-truth-v5"
@@ -21607,6 +21701,11 @@ final class OwnerTruthCandidateReviewUseCase {
                 return candidate.sourceID == sourceIDFilter
                     && candidate.sourceReferences.contains(where: { $0.sourceID == sourceIDFilter })
             }
+            if let after = pageStarts.last,
+               inbox.candidates.contains(where: { $0.id.rawValue.uuidString <= after.rawValue.uuidString }) {
+                transitionFailure(.requestFailed)
+                return
+            }
             if minimumKnownMemoryRevision != nil,
                inbox.memoryRevision == nil {
                 transitionFailure(.candidateVersionChanged)
@@ -21652,6 +21751,7 @@ final class OwnerTruthCandidateReviewUseCase {
                 return nextCandidate.candidateVersion == previousCandidate.candidateVersion
             }
             candidatesByID = nextCandidates
+            nextAfter = inbox.nextAfter
             orderedCandidateIDs = scopedCandidates.map(\.id)
             batchCommandIDsByCandidateID = retainedBatchCommandIDs
             memoryRevision = inbox.memoryRevision
@@ -21788,7 +21888,7 @@ final class OwnerTruthCandidateReviewUseCase {
                 intentID: operationID
             )
             completeInboxRefresh()
-            if !orderedCandidateIDs.isEmpty {
+            if !orderedCandidateIDs.isEmpty || hasNextPage {
                 refresh(checkPendingResults: false)
             }
         case .notSent(let error):
@@ -21838,7 +21938,9 @@ final class OwnerTruthCandidateReviewUseCase {
         }
     }
 
-    private func recoverPendingReviewResultIfNeeded() -> PendingReviewRecoveryDisposition {
+    private func recoverPendingReviewResultIfNeeded(
+        refreshInboxIfUnknown: Bool = false
+    ) -> PendingReviewRecoveryDisposition {
         if activeGroupResultLookup != nil {
             return .handled
         }
@@ -21857,6 +21959,7 @@ final class OwnerTruthCandidateReviewUseCase {
                 vaultID: vaultID.rawValue
             )
             guard !records.isEmpty || !groupRecords.isEmpty else {
+                lastPendingLookupID = nil
                 if requiresFreshInboxAfterGroupResolution {
                     groupPendingRecoveryState = .refreshing
                     return .requiresFreshInbox
@@ -21872,20 +21975,26 @@ final class OwnerTruthCandidateReviewUseCase {
                 transitionFailure(.accountUnavailable)
                 return .handled
             }
-            if records.count + groupRecords.count > 1 {
+            let pendingIDs = records.map(\.candidateID) + groupRecords.flatMap(\.binding.candidateIDs)
+            if pendingIDs.count != Set(pendingIDs).count {
                 groupPendingRecoveryState = groupRecords.isEmpty ? .none : .blocked
                 pendingReviewNotice = .reviewResultInconsistent
                 transitionFailure(.reviewResultInconsistent)
                 return .handled
             }
-            if let record = records.first {
-                pendingReviewNotice = .reviewOutcomeUnknown
-                lookupPendingReviewResult(record, continueInboxRefresh: true)
-                return .handled
-            }
-            guard let groupRecord = groupRecords.first else { return .none }
+            // Each retry checks one original command; a missing receipt must not starve other reviews.
+            let commands = records.map(\.commandID) + groupRecords.map(\.commandID)
+            let next = lastPendingLookupID.flatMap { commands.firstIndex(of: $0) }
+                .map { ($0 + 1) % commands.count } ?? 0
+            lastPendingLookupID = commands[next]
             pendingReviewNotice = .reviewOutcomeUnknown
-            lookupPendingGroupReviewResult(groupRecord)
+            if next < records.count {
+                lookupPendingReviewResult(records[next], continueInboxRefresh: true)
+            } else {
+                lookupPendingGroupReviewResult(
+                    groupRecords[next - records.count], refreshInboxIfUnknown: refreshInboxIfUnknown
+                )
+            }
             return .handled
         } catch {
             groupPendingRecoveryState = .blocked
@@ -21912,7 +22021,8 @@ final class OwnerTruthCandidateReviewUseCase {
     }
 
     private func lookupPendingGroupReviewResult(
-        _ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord
+        _ record: OwnerTruthMemoryChangeSetGroupPendingResultRecord,
+        refreshInboxIfUnknown: Bool
     ) {
         guard activeGroupResultLookup == nil,
               record.subjectID == accountLease.subjectId,
@@ -21930,7 +22040,8 @@ final class OwnerTruthCandidateReviewUseCase {
             requestID: UUID(),
             subjectID: record.subjectID,
             vaultID: record.vaultID,
-            commandID: record.commandID
+            commandID: record.commandID,
+            refreshInboxIfUnknown: refreshInboxIfUnknown
         )
         activeGroupResultLookup = identity
         verifiedGroup = nil
@@ -21967,9 +22078,17 @@ final class OwnerTruthCandidateReviewUseCase {
             identity: identity,
             state: "unresolved"
         )
+        finishUnknownGroupLookup(identity)
+    }
+
+    private func finishUnknownGroupLookup(_ identity: GroupPendingLookupIdentity) {
         groupPendingRecoveryState = .unresolved
         pendingReviewNotice = .reviewOutcomeUnknown
         transitionFailure(.reviewOutcomeUnknown)
+        if identity.refreshInboxIfUnknown, activeInboxRefreshRequestID == nil,
+           !requiresFreshInboxAfterGroupResolution, candidatesByID.isEmpty {
+            refresh(checkPendingResults: false)
+        }
     }
 
     private func receivePendingGroupReviewLookup(
@@ -22096,16 +22215,14 @@ final class OwnerTruthCandidateReviewUseCase {
                 state: "refreshing"
             )
             pendingReviewNotice = nil
-            refresh(checkPendingResults: true)
+            refresh(checkPendingResults: false)
         case .success, .failure:
-            groupPendingRecoveryState = .unresolved
             logGroupPendingRecoveryEvent(
                 "resultUnresolved",
                 identity: identity,
                 state: "unresolved"
             )
-            pendingReviewNotice = .reviewOutcomeUnknown
-            transitionFailure(.reviewOutcomeUnknown)
+            finishUnknownGroupLookup(identity)
         }
     }
 
@@ -22260,7 +22377,7 @@ final class OwnerTruthCandidateReviewUseCase {
             )
         }
         completeInboxRefresh()
-        if continueInboxRefresh, resolvedCommittedDecision {
+        if continueInboxRefresh, resolvedCommittedDecision || candidatesByID.isEmpty {
             refresh(checkPendingResults: false)
         }
     }
@@ -22347,13 +22464,14 @@ final class OwnerTruthCandidateReviewUseCase {
     ) {
         candidatesByID.removeValue(forKey: candidateID)
         orderedCandidateIDs.removeAll { $0 == candidateID }
-        memoryRevision = decision.memoryRevision ?? memoryRevision
+        if let revision = decision.memoryRevision { memoryRevision = max(memoryRevision ?? 0, revision) }
         minimumKnownMemoryRevision = max(
             minimumKnownMemoryRevision ?? 0,
             decision.memoryRevision ?? memoryRevision ?? 0
         )
         let receipt = Self.receiptViewState(from: decision)
-        let notice = Self.successNotice(for: expectedAction)
+        let notice: OwnerTruthCandidateInboxNotice = decision.receipt.decision == .accepted
+            && decision.memoryActivation.outcome == .notApplicable ? .noPersonalFact : Self.successNotice(for: expectedAction)
         pendingReviewNotice = nil
         if generation == operationGeneration {
             viewState = OwnerTruthCandidateInboxViewState(
@@ -22439,6 +22557,8 @@ final class OwnerTruthCandidateReviewUseCase {
     }
 
     private func resetForUnavailable(_ notice: OwnerTruthCandidateInboxNotice) {
+        pageStarts.removeAll()
+        nextAfter = nil
         verifiedGroup = nil
         resolvedLiveThemes.removeAll()
         let hadGroupPendingRecovery = activeGroupResultLookup != nil
@@ -22447,6 +22567,7 @@ final class OwnerTruthCandidateReviewUseCase {
         operationGeneration &+= 1
         activeInboxRefreshRequestID = nil
         activeResultLookupCommandID = nil
+        lastPendingLookupID = nil
         activeGroupResultLookup = nil
         groupPendingRecoveryState = hadGroupPendingRecovery ? .blocked : .none
         hasTrailingInboxRefresh = false
@@ -26846,7 +26967,7 @@ final class OwnerTruthCandidateEditDraftStore {
               for lease: AccountLease) throws -> Draft {
         Self.lock.lock(); defer { Self.lock.unlock() }
         guard !candidateID.isEmpty, !baseContentHash.isEmpty, baseProposalVersion > 0,
-              primaryValue.utf8.count <= 64 * 1_024, facetValues.count <= 16,
+              Self.validText(primaryValue), facetValues.count <= 16,
               facetValues.values.allSatisfy({ $0.utf8.count <= 4_096 }) else {
             throw StoreError.invalidDraft
         }
@@ -26862,28 +26983,37 @@ final class OwnerTruthCandidateEditDraftStore {
         let url = try location(candidateID, lease)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(draft)
-        guard data.count <= 128 * 1_024 else { throw StoreError.invalidDraft }
+        guard data.count <= 65_536 else { throw StoreError.invalidDraft }
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         guard try Data(contentsOf: url) == data else { throw StoreError.corruptDraft }
         return draft
+    }
+    private static func validText(_ text: String) -> Bool {
+        guard text.utf8.count <= 65_536 else { return false }
+        if text.hasPrefix("{"), let values = try? JSONDecoder().decode([String: String].self, from: Data(text.utf8)) {
+            return values.values.allSatisfy { $0.count <= 4_000 }
+        }
+        return text.count <= 4_000
     }
     /// Explicit user-reviewed merge. Persist the old edit as an archive before
     /// replacing its base; a failed write leaves the original draft readable.
     @discardableResult
     func mergeOntoProposal(candidateID: String, baseProposalVersion: Int, baseContentHash: String,
-                           primaryValue: String, expectedEditRevision: Int, for lease: AccountLease) throws -> Draft {
+                           primaryValue: String, facetValues: [String: String]? = nil,
+                           expectedEditRevision: Int, for lease: AccountLease) throws -> Draft {
         Self.lock.lock(); defer { Self.lock.unlock() }
         guard let old = try read(candidateID, lease), old.editRevision == expectedEditRevision,
               baseProposalVersion > old.baseProposalVersion, !baseContentHash.isEmpty,
-              primaryValue.utf8.count <= 64 * 1_024 else { throw StoreError.staleEdit }
+              Self.validText(primaryValue), (facetValues?.count ?? 0) <= 16,
+              facetValues?.values.allSatisfy({ $0.utf8.count <= 4_096 }) != false else { throw StoreError.staleEdit }
         let url = try location(candidateID, lease)
         let archive = url.deletingPathExtension().appendingPathExtension("edit-\(old.editRevision).archive")
         try JSONEncoder().encode(old).write(to: archive, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         let next = Draft(schemaVersion: 1, scopeDigest: old.scopeDigest, candidateID: candidateID,
             baseProposalVersion: baseProposalVersion, baseContentHash: baseContentHash, primaryValue: primaryValue,
-            facetValues: old.facetValues, editRevision: old.editRevision + 1)
+            facetValues: facetValues ?? old.facetValues, editRevision: old.editRevision + 1)
         let data = try JSONEncoder().encode(next)
-        guard data.count <= 128 * 1_024 else { throw StoreError.invalidDraft }
+        guard data.count <= 65_536 else { throw StoreError.invalidDraft }
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         guard try read(candidateID, lease) == next else { throw StoreError.corruptDraft }
         return next
@@ -26928,6 +27058,7 @@ struct OwnerTruthLiveRecoveryProgress: Codable, Equatable, Sendable {
         let state: String
         let themeCount: Int
         var isPartial: Bool? = nil
+        var failureCode: String? = nil
     }
     struct SessionBinding: Codable, Equatable, Sendable {
         let threadId: UUID

@@ -3549,6 +3549,27 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertTrue(try store.load(candidateID: topic, for: lease)!.primaryValue.contains("三年"))
     }
 
+    func testOversizedDraftPreservesPreviousRevisionAndCanBeShortened() throws {
+        let (_, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthCandidateEditDraftStore(directory: root)
+        let first = try store.save(candidateID: "topic", baseProposalVersion: 1, baseContentHash: "hash",
+            primaryValue: "已保存", facetValues: [:], expectedEditRevision: 0, for: lease)
+        let text = String(repeating: "字", count: 4000)
+        let group = Dictionary(uniqueKeysWithValues: (0..<6).map { (String($0), text) })
+        let encoded = String(decoding: try JSONEncoder().encode(group), as: UTF8.self)
+        for invalid in [encoded, text + "多"] {
+            XCTAssertThrowsError(try store.save(candidateID: "topic", baseProposalVersion: 1, baseContentHash: "hash",
+                primaryValue: invalid, facetValues: [:], expectedEditRevision: 1, for: lease))
+        }
+        XCTAssertEqual(try store.load(candidateID: "topic", for: lease), first)
+        let shorter = try store.save(candidateID: "topic", baseProposalVersion: 1, baseContentHash: "hash",
+            primaryValue: text, facetValues: [:], expectedEditRevision: 1, for: lease)
+        XCTAssertThrowsError(try store.discardReviewedLiveDraft(first, for: lease))
+        XCTAssertEqual(try store.load(candidateID: "topic", for: lease), shorter)
+    }
+
     func testCandidateEditDraftSurvivesRebuildAndDoesNotRebaseOrCrossAccounts() throws {
         let (_, lease) = try makeActiveRuntime()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("draft-\(UUID())")
@@ -3592,6 +3613,10 @@ final class OwnerTruthContractsTests: XCTestCase {
                        "未提交的杭州旅行补充")
         XCTAssertEqual(try store.load(candidateID: item.id.rawValue.uuidString, for: lease)?.baseProposalVersion,
                        item.candidateVersion)
+        // A callback without a matching submission must not erase a restored edit.
+        restored.reviewDidCommit()
+        XCTAssertNotNil(try store.load(candidateID: item.id.rawValue.uuidString, for: lease))
+        XCTAssertTrue(restored.beginReviewSubmission())
         restored.reviewDidCommit()
         XCTAssertNil(try store.load(candidateID: item.id.rawValue.uuidString, for: lease))
     }
@@ -3754,6 +3779,30 @@ final class OwnerTruthContractsTests: XCTestCase {
         let restored = try JSONDecoder().decode(OwnerTruthInterviewNaturalInputReceipt.self,
             from: JSONEncoder().encode(accepted))
         XCTAssertEqual(restored.recoveryProgress, accepted.recoveryProgress)
+        let threadID = command.threadID.rawValue.uuidString.lowercased()
+        let sessionID = command.sessionID.rawValue.uuidString.lowercased()
+        let hash = SHA256.hash(data: Data(command.commandID.utf8)).map { String(format: "%02x", $0) }.joined()
+        var lookup: [String: Any] = [
+            "schemaVersion": OwnerTruthLiveDeliveryStatus.schemaVersion, "vaultId": vault.rawValue,
+            "productSessionId": "recovery", "observedAt": "2026-09-15T03:00:00Z",
+            "session": ["sessionId": sessionID, "threadId": threadID, "threadVersion": 1,
+                        "sessionVersion": 1, "continuousClientSequence": 0, "authorityEpoch": 0,
+                        "state": "active", "boundary": "open"] as [String: Any],
+            "window": ["fromClientSequence": 1, "limit": 64, "missingClientSequences": [Int]()] as [String: Any],
+            "deliveries": [[String: Any]](),
+            "operations": [["operation": "startInterviewSession", "commandIdHash": hash,
+                            "receiptId": UUID().uuidString, "sessionId": sessionID,
+                            "threadId": threadID, "resultState": "active"]]]
+        func recovered() throws -> OwnerTruthInterviewNaturalInputReceipt? {
+            try OwnerTruthLiveDeliveryStatus(backendJSONObject: lookup, expectedVaultID: vault,
+                expectedSessionID: command.sessionID, expectedProductSessionID: "recovery")
+                .confirmedStartedReceipt(for: command)
+        }
+        XCTAssertNil(try recovered())
+        lookup["recovery"] = progress
+        XCTAssertEqual(try recovered()?.recoveryProgress, accepted.recoveryProgress)
+        lookup["recovery"] = progress.merging(["generation": 2]) { _, new in new }
+        XCTAssertThrowsError(try recovered())
         progress["sessionId"] = UUID().uuidString; object["recovery"] = progress
         XCTAssertThrowsError(try OwnerTruthInterviewNaturalInputReceipt(backendJSONObject: object, expectedVaultID: vault))
     }
@@ -18507,6 +18556,36 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(rebuiltCheckpoint.records(for: lease).count, 1)
     }
 
+    func testCandidatePageCursorAndSourceSurviveRefreshWithoutMixingPages() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let source = recordID("00000000-0000-0000-0000-0000000006a3")
+        let a = recordID("00000000-0000-0000-0000-0000000006d7")
+        let b = recordID("00000000-0000-0000-0000-0000000006d8")
+        var first = sequentialV5CandidateInboxJSONObject(vaultID: lease.vaultId, candidateIDs: [a],
+                                                       memoryRevision: 1, proposalGeneration: 1)
+        first["nextAfter"] = b.rawValue.uuidString
+        XCTAssertThrowsError(try OwnerTruthCandidateInbox(backendJSONObject: first, expectedVaultID: vault))
+        first["nextAfter"] = a.rawValue.uuidString
+        let second = sequentialV5CandidateInboxJSONObject(vaultID: lease.vaultId, candidateIDs: [b],
+                                                        memoryRevision: 2, proposalGeneration: 2)
+        let client = CandidateReviewClientSpy()
+        client.inboxResults = try [first, second, second].map {
+            .success(try OwnerTruthCandidateInbox(backendJSONObject: $0, expectedVaultID: vault))
+        }
+        let useCase = OwnerTruthCandidateReviewUseCase(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, qaGateEnabled: { true }, sourceIDFilter: source)
+        useCase.send(.refresh)
+        XCTAssertTrue(useCase.hasNextPage)
+        useCase.changePage(forward: true)
+        XCTAssertTrue(useCase.hasPreviousPage)
+        XCTAssertFalse(useCase.hasNextPage)
+        useCase.send(.refresh)
+        XCTAssertEqual(useCase.viewState.items.map(\.id), [b])
+        XCTAssertEqual(client.requestedInboxReadContexts.map { $0.page?.after }, [nil, a, a])
+        XCTAssertTrue(client.requestedInboxReadContexts.allSatisfy { $0.nextAttempt.page?.sourceID == source })
+    }
+
     func testCandidateInboxRefreshIsSingleFlightWithOneBoundedTrailingRead() throws {
         let (runtime, lease) = try makeActiveRuntime()
         let client = CandidateReviewClientSpy()
@@ -23102,6 +23181,27 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(detail.record.confirmedCount, 2)
     }
 
+    func testFormalFacetChangeClearsOnlyExplicitFieldAndPreservesEvidence() throws {
+        var facets: [String: Any] = ["confidence": 0.8]
+        for kind in OwnerTruthMemoryFacetKind.allCases { facets[kind.rawValue] = [] }
+        facets["people"] = [["value": "姐姐", "confidence": 0.7, "evidenceMode": "ownerStated"]]
+        facets["places"] = [["value": "旧居", "confidence": 1.0, "evidenceMode": "ownerStated"]]
+        let version = try OwnerTruthFormalMemoryVersion(backendJSONObject: [
+            "versionId": UUID().uuidString, "versionNumber": 1, "status": "current", "decision": "accepted",
+            "contentSchemaVersion": "owner-truth-v5", "contentHash": String(repeating: "a", count: 64),
+            "content": ["event": "我和姐姐一起读书", "facets": facets],
+            "sourceCount": 1, "createdAt": "2026-08-24T12:37:35Z",
+        ])
+        let edited = version.content(replacingEditableText: version.summary, editedFacets: [.people: "姐姐", .places: ""])
+        XCTAssertEqual(edited["changedFacetKeys"], .array([.string("places")]))
+        guard case .object(let changed)? = edited["facets"], case .object(let raw)? = version.content["facets"]
+        else { return XCTFail("Missing facets") }
+        XCTAssertEqual(changed["places"], .array([]))
+        XCTAssertEqual(changed["people"], raw["people"])
+        XCTAssertEqual(changed["confidence"], raw["confidence"])
+        XCTAssertEqual(version.content(replacingEditableText: version.summary, editedFacets: [.places: "旧居"]), version.content)
+    }
+
     func testFormalMemoryRevisionRequiresSecondConfirmation() throws {
         let content: [String: OwnerTruthJSONValue] = ["summary": .string("修订后的正式记忆")]
         XCTAssertThrowsError(
@@ -24824,6 +24924,21 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNil(result.memoryActivation.memoryVersionID)
     }
 
+    func testNoPersonalFactRequiresExplicitAcceptedReceipt() throws {
+        let id = OwnerTruthRecordID(rawValue: UUID())
+        var payload: [String: Any] = [
+            "schemaVersion": OwnerTruthCandidateDecisionResult.schemaVersion, "status": "created",
+            "receipt": ["receiptId": UUID().uuidString, "candidateId": id.rawValue.uuidString,
+                        "decision": "accepted", "candidateVersion": 2, "candidateBeforeHash": "before",
+                        "candidateAfterHash": "after"] as [String: Any],
+            "memoryActivation": ["status": "notApplicable", "changeSetOperation": "noPersonalFact"],
+        ]
+        let result = try OwnerTruthCandidateDecisionResult(backendJSONObject: payload, expectedCandidateID: id)
+        XCTAssertNil(result.memoryActivation.memoryVersionID)
+        payload["memoryActivation"] = ["status": "notApplicable", "changeSetOperation": "add"]
+        XCTAssertThrowsError(try OwnerTruthCandidateDecisionResult(backendJSONObject: payload, expectedCandidateID: id))
+    }
+
     func testAcceptedDecisionRejectsMissingMemoryVersionActivation() throws {
         let candidateID = OwnerTruthRecordID(
             rawValue: UUID(uuidString: "00000000-0000-0000-0000-000000000030")!
@@ -25417,7 +25532,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(useCase.viewState.notice, .reviewOutcomeUnknown)
     }
 
-    func testCandidateReviewInFlightAndTimedOutLookupBlockAnotherCandidateWrite() throws {
+    func testPendingLookupKeepsOriginalBindingButAllowsIndependentCandidateAfterTimeout() throws {
         let (runtime, lease) = try makeActiveRuntime()
         let firstID = recordID("00000000-0000-0000-0000-0000000006b4")
         let secondID = recordID("00000000-0000-0000-0000-0000000006b5")
@@ -25430,6 +25545,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         ))
         client.reviewTransportOutcomes = [
             .outcomeUnknown(URLError(.networkConnectionLost)),
+            .outcomeUnknown(URLError(.timedOut)),
         ]
         client.deferDecisionLookup = true
         let store = OwnerTruthCandidateReviewTransientPendingResultStore()
@@ -25438,7 +25554,7 @@ final class OwnerTruthContractsTests: XCTestCase {
             client: client,
             accountLeaseRuntime: runtime,
             qaGateEnabled: { true },
-            commandIDFactory: { "candidate-review-inflight-lookup" },
+            commandIDFactory: { client.reviewedCommands.isEmpty ? "candidate-review-inflight-lookup" : "unrelated-review" },
             pendingResultStore: store
         )
 
@@ -25460,15 +25576,15 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(useCase.viewState.notice, .reviewOutcomeUnknown)
         useCase.send(.reject(candidateID: secondID, displayedBinding: secondBinding))
 
-        XCTAssertEqual(client.reviewedCommands.count, 1)
+        XCTAssertEqual(client.reviewedCommands.count, 2)
         XCTAssertEqual(client.decisionLookupCommandIDs, [
             "candidate-review-inflight-lookup",
-            "candidate-review-inflight-lookup",
+            "unrelated-review",
         ])
-        XCTAssertEqual(
-            try store.records(subjectID: lease.subjectId, vaultID: lease.vaultId).count,
-            1
-        )
+        let records = try store.records(subjectID: lease.subjectId, vaultID: lease.vaultId)
+        XCTAssertEqual(records.map(\.candidateID), [firstID.rawValue, secondID.rawValue])
+        XCTAssertThrowsError(try OwnerTruthLiveConfirmationPendingAccess.check(
+            [firstID.rawValue, UUID()], subject: lease.subjectId, vault: lease.vaultId, store: store))
     }
 
     @MainActor
@@ -27960,7 +28076,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         useCase.send(.refresh)
 
         XCTAssertEqual(useCase.groupPendingRecoveryState, .unresolved)
-        XCTAssertEqual(client.inboxRequestCount, 0)
+        XCTAssertEqual(client.inboxRequestCount, 1)
         XCTAssertEqual(client.changeSetGroupLookupCommandIDs, [commandID])
         XCTAssertEqual(try store.groupRecords(
             subjectID: lease.subjectId,
@@ -27971,7 +28087,7 @@ final class OwnerTruthContractsTests: XCTestCase {
 
         XCTAssertEqual(client.changeSetGroupLookupCommandIDs, [commandID, commandID])
         XCTAssertEqual(client.confirmedGroupCommands.count, 0)
-        XCTAssertEqual(client.inboxRequestCount, 1)
+        XCTAssertEqual(client.inboxRequestCount, 2)
         XCTAssertEqual(useCase.viewState.phase, .empty)
         XCTAssertEqual(useCase.groupPendingRecoveryState, .none)
         XCTAssertTrue(try store.groupRecords(
@@ -28000,6 +28116,11 @@ final class OwnerTruthContractsTests: XCTestCase {
         ))
         let client = CandidateReviewClientSpy()
         client.deferChangeSetGroupLookup = true
+        client.inboxResult = .success(try sequentialV5CandidateInbox(
+            vaultID: lease.vaultId,
+            candidateIDs: [recordID("00000000-0000-0000-0000-000000000899")],
+            memoryRevision: proposal.baseMemoryRevision, proposalGeneration: 4
+        ))
         var deadlines: [() -> Void] = []
         let useCase = OwnerTruthCandidateReviewUseCase(
             accountLease: lease,
@@ -28025,7 +28146,8 @@ final class OwnerTruthContractsTests: XCTestCase {
         )
 
         XCTAssertEqual(useCase.groupPendingRecoveryState, .unresolved)
-        XCTAssertEqual(client.inboxRequestCount, 0)
+        XCTAssertEqual(client.inboxRequestCount, 1)
+        XCTAssertEqual(useCase.viewState.items.count, 1)
         XCTAssertEqual(try store.groupRecords(
             subjectID: lease.subjectId,
             vaultID: lease.vaultId
@@ -28462,7 +28584,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(client.confirmedGroupCommands.count, 0)
     }
 
-    func testG14MultiplePendingRecordsKeepWholeVaultWriteProtected() throws {
+    func testG14DisjointPendingGroupsCanBeVerifiedIndependently() throws {
         let (runtime, lease) = try makeActiveRuntime()
         let vaultID = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
         let store = OwnerTruthCandidateReviewTransientPendingResultStore()
@@ -28482,6 +28604,11 @@ final class OwnerTruthContractsTests: XCTestCase {
             ))
         }
         let client = CandidateReviewClientSpy()
+        client.inboxResult = .success(try sequentialV5CandidateInbox(
+            vaultID: lease.vaultId,
+            candidateIDs: [recordID("00000000-0000-0000-0000-000000000899")],
+            memoryRevision: 14, proposalGeneration: 4
+        ))
         let useCase = OwnerTruthCandidateReviewUseCase(
             accountLease: lease,
             client: client,
@@ -28492,9 +28619,15 @@ final class OwnerTruthContractsTests: XCTestCase {
 
         useCase.send(.refresh)
 
-        XCTAssertEqual(useCase.groupPendingRecoveryState, .blocked)
-        XCTAssertEqual(useCase.viewState.notice, .reviewResultInconsistent)
-        XCTAssertTrue(client.changeSetGroupLookupCommandIDs.isEmpty)
+        XCTAssertEqual(useCase.groupPendingRecoveryState, .unresolved)
+        XCTAssertEqual(useCase.viewState.notice, .reviewOutcomeUnknown)
+        XCTAssertEqual(client.changeSetGroupLookupCommandIDs, ["group-recovery-multiple-841"])
+        XCTAssertEqual(useCase.viewState.items.count, 1)
+        useCase.resumePendingReviewResultIfNeeded()
+        XCTAssertEqual(client.changeSetGroupLookupCommandIDs, [
+            "group-recovery-multiple-841", "group-recovery-multiple-842"
+        ])
+        XCTAssertEqual(client.inboxRequestCount, 1)
         XCTAssertTrue(client.reviewedCommands.isEmpty)
         XCTAssertTrue(client.confirmedGroupCommands.isEmpty)
         XCTAssertEqual(try store.groupRecords(
@@ -31164,6 +31297,51 @@ final class OwnerTruthContractsTests: XCTestCase {
             ISO8601DateFormatter().string(from: capturedAt)
         )
         XCTAssertEqual(end.backendPayload["lastClientSequenceNumber"] as? Int, 3)
+    }
+
+    func testFailedLocalLiveWriteCannotBeOvertakenOrTreatedAsEmpty() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // The outbox retries the same atomic write once before surfacing a failure.
+        var failuresRemaining = 2
+        let outbox = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root, atomicWrite: { data, url in
+            if failuresRemaining > 0 {
+                failuresRemaining -= 1
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            _ = try KnowledgeLocalStoragePolicy.write(data, to: url)
+        })
+        let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: InterviewNaturalInputClientSpy(),
+            accountLeaseRuntime: runtime, productSessionID: "write-failed", liveTurnOutboxStore: outbox,
+            naturalInputPolicyAvailable: { false }, candidateReviewPolicyAvailable: { false })
+        coordinator.appendOwnerTurn("第一句")
+        coordinator.appendOwnerTurn("第二句")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { coordinator.unsavedTurnCount == 2 })
+        XCTAssertTrue(outbox.snapshots(for: lease).isEmpty)
+        coordinator.finish()
+        XCTAssertNotEqual(coordinator.state, .empty)
+        coordinator.retryUnsavedTurns()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { coordinator.unsavedTurnCount == 0 &&
+            outbox.snapshots(for: lease).first?.pendingTurns.count == 2 })
+        XCTAssertEqual(outbox.snapshots(for: lease).first?.pendingTurns.map(\.text), ["第一句", "第二句"])
+    }
+
+    func testOutboxPartialReadDoesNotReportAnEmptyConversation() throws {
+        let (_, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        XCTAssertTrue(store.scan(for: lease).isComplete)
+        _ = try store.enqueue(role: .owner, text: "测试", for: lease, productSessionID: "scene")
+        let scope = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil).first)
+        let damaged = scope.appendingPathComponent("corrupt.json")
+        try Data([0]).write(to: damaged)
+        let result = store.scan(for: lease)
+        XCTAssertFalse(result.isComplete)
+        XCTAssertEqual(result.snapshots.map(\.productSessionID), ["scene"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: damaged.path))
     }
 
     func testLiveTurnOutboxPersistsReplaysAndIsolatesAccountScope() throws {
@@ -39074,6 +39252,7 @@ final class OwnerTruthContractsTests: XCTestCase {
             completionCheckpointStore: EchoLiveMemoryCompletionCheckpointStore(
                 rootDirectory: root.appendingPathComponent("checkpoint")
             ),
+            recoveryEnabled: expectsRecovery,
             naturalInputPolicyAvailable: { true },
             candidateReviewPolicyAvailable: { true }
         )
@@ -46992,6 +47171,14 @@ private final class DeferredFormalMemoryReadClient: OwnerTruthFormalMemoryClient
         completion(.failure(OwnerTruthFormalMemoryContractError.invalidDetail("not used")))
     }
 
+    func previewOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID,
+        command: OwnerTruthFormalMemoryRevisionCommand,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        completion(.failure(OwnerTruthFormalMemoryContractError.invalidRevision("not used")))
+    }
+
     func reviseOwnerTruthFormalMemory(
         vaultID: OwnerTruthVaultID,
         memoryID: OwnerTruthRecordID,
@@ -47114,6 +47301,14 @@ private final class LifecycleFormalMemoryReadClient:
             completion(OwnerTruthReadOutcome(readContext: readContext, result: .success(profileResultForPresentation)))
         }
         return OwnerTruthReadHandle { [weak self] in self?.profileCancellationCount += 1 }
+    }
+
+    func previewOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID,
+        command: OwnerTruthFormalMemoryRevisionCommand,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        completion(.failure(OwnerTruthFormalMemoryContractError.invalidRevision("not used")))
     }
 
     func reviseOwnerTruthFormalMemory(
@@ -49679,6 +49874,7 @@ extension OwnerTruthContractsTests {
             ("wrongStatus", 500, #"{"detail":{"code":"themeReviewCoverageChanged"}}"#, false, false),
             ("unavailable", 503, #"{"detail":"themeLateOwnerTurnUnverifiable"}"#, false, false),
             ("wrongVersion", 409, #"{"detail":"themeVersionChanged"}"#, false, false),
+            ("verifiedVersion", 409, #"{"detail":{"code":"themeVersionChanged","commandId":"original","writeOutcome":"notApplied"}}"#, false, true),
             ("suffix", 409, #"{"detail":"themeReviewCoverageChanged!"}"#, false, false),
             ("trim", 409, #"{"detail":" themeReviewCoverageChanged "}"#, false, false),
             ("trimCode", 409, #"{"detail":{"code":" themeReviewCoverageChanged"}}"#, false, false),

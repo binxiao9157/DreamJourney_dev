@@ -1581,6 +1581,7 @@ struct ArchiveMediaRuntimeCapability {
 }
 
 struct BackendRuntimeConfig {
+    let liveRecoveryProtocols: Set<String>
     let capabilitySnapshotSchemaVersion: Int
     let capabilitySnapshots: [String: RuntimeCapabilitySnapshot]
     let realtimeTokenAvailable: Bool
@@ -1600,6 +1601,7 @@ struct BackendRuntimeConfig {
     let passwordAuthentication: BackendPasswordAuthenticationCapability
 
     init(json: [String: Any]) {
+        liveRecoveryProtocols = Set(json["liveRecoveryProtocols"] as? [String] ?? [])
         capabilitySnapshotSchemaVersion = Self.intValue(json["capabilitySnapshotSchemaVersion"]) ?? 0
         let rawSnapshots = json["capabilitySnapshots"] as? [String: Any] ?? [:]
         let decodedSnapshots: [String: RuntimeCapabilitySnapshot] = rawSnapshots.reduce(into: [:]) { result, entry in
@@ -6885,8 +6887,10 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         enum LiveThemeRejection: String {
             case themeReviewCoverageChanged
             case themeLateOwnerTurnUnverifiable
+            case themeVersionChanged
         }
         fileprivate(set) var liveThemeRejection: LiveThemeRejection?
+        fileprivate(set) var rejectedThemeCommandID: String?
         // Exact structured detail.code; display normalization is not proof.
         fileprivate(set) var liveThemeWireCode: String?
 
@@ -7102,6 +7106,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         let value: DreamJourneyBackendClient
     }
     private final class CandidateInboxReadAttemptState: @unchecked Sendable {
+        private let page: OwnerTruthCandidateInboxReadContext.Page?
         private let lock = NSLock()
         private var latestAttempt: Int
         private let intentStartedAt: Date
@@ -7113,6 +7118,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         private var cancelled = false
 
         init(context: OwnerTruthCandidateInboxReadContext) {
+            page = context.page
             latestAttempt = max(1, context.attempt)
             intentStartedAt = context.intentStartedAt
             deadline = context.deadline
@@ -7123,6 +7129,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         }
 
         init(context: OwnerTruthReadContext) {
+            page = nil
             latestAttempt = max(1, context.attempt)
             intentStartedAt = context.intentStartedAt
             deadline = context.deadline
@@ -7164,7 +7171,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             let policyFetchCountSnapshot = policyFetchCount
             let authRecoveryCountSnapshot = authRecoveryCount
             lock.unlock()
-            return OwnerTruthCandidateInboxReadContext(
+            var context = OwnerTruthCandidateInboxReadContext(
                 traceID: traceID,
                 attempt: attempt,
                 intentStartedAt: intentStartedAt,
@@ -7173,6 +7180,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 policyFetchCount: policyFetchCountSnapshot,
                 authRecoveryCount: authRecoveryCountSnapshot
             )
+            context.page = page
+            return context
         }
 
         func context(
@@ -9143,7 +9152,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             return
         }
         requestJSON(
-            path: "/v2/vaults/\(pathComponent(vaultID.rawValue))/candidates",
+            path: "/v2/vaults/\(pathComponent(vaultID.rawValue))/candidates" + (readContext.page?.query ?? ""),
             method: .get,
             payload: nil,
             authPolicy: .userRequired,
@@ -10201,11 +10210,20 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         )
     }
 
-    func reviseOwnerTruthFormalMemory(
-        vaultID: OwnerTruthVaultID,
-        memoryID: OwnerTruthRecordID,
+    func previewOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID,
         command: OwnerTruthFormalMemoryRevisionCommand,
-        completion: @escaping (Result<OwnerTruthFormalMemoryRevisionReceipt, Error>) -> Void
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        var payload = command.backendPayload
+        payload.removeValue(forKey: "secondConfirmation")
+        requestMemoryRevision(vaultID: vaultID, memoryID: memoryID, preview: true,
+                              payload: payload, completion: completion)
+    }
+
+    private func requestMemoryRevision(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID, preview: Bool, payload: [String: Any],
+        completion: @escaping (Result<[String: Any], Error>) -> Void
     ) {
         let isQALane = OwnerTruthCandidateReviewQAGate.isEnabled
         let decision = isQALane
@@ -10221,13 +10239,23 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             return
         }
         requestJSON(
-            path: "/v2/vaults/\(pathComponent(vaultID.rawValue))/memories/\(pathComponent(memoryID.rawValue.uuidString))/revisions",
+            path: "/v2/vaults/\(pathComponent(vaultID.rawValue))/memories/\(pathComponent(memoryID.rawValue.uuidString))/revisions" + (preview ? "/preview" : ""),
             method: .post,
-            payload: command.backendPayload,
+            payload: payload,
             authPolicy: .userRequired,
             featureDecision: decision,
-            additionalHeaders: isQALane ? ["X-DreamJourney-QA-Owner-Truth": "1"] : [:]
-        ) { result in
+            additionalHeaders: isQALane ? ["X-DreamJourney-QA-Owner-Truth": "1"] : [:],
+            completion: completion
+        )
+    }
+
+    func reviseOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID,
+        memoryID: OwnerTruthRecordID,
+        command: OwnerTruthFormalMemoryRevisionCommand,
+        completion: @escaping (Result<OwnerTruthFormalMemoryRevisionReceipt, Error>) -> Void
+    ) {
+        requestMemoryRevision(vaultID: vaultID, memoryID: memoryID, preview: false, payload: command.backendPayload) { result in
             switch result {
             case .success(let object):
                 do {
@@ -18303,6 +18331,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         var context = BackendErrorContext(code: parsed?.code, operationId: parsed?.operationId,
             retryAfterSeconds: max(parsed?.retryAfterSeconds ?? 0, seconds), detail: parsed?.detail ?? "请求暂不可用，请稍后重试")
         context.liveThemeRejection = parsed?.liveThemeRejection
+        context.rejectedThemeCommandID = parsed?.rejectedThemeCommandID
         context.liveThemeWireCode = parsed?.liveThemeWireCode
         return context
     }
@@ -18329,6 +18358,12 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 )
                 if let raw = detail["code"] as? String {
                     context.liveThemeRejection = .init(rawValue: raw)
+                    if raw == "themeVersionChanged" {
+                        context.rejectedThemeCommandID = detail["commandId"] as? String
+                        if detail["writeOutcome"] as? String != "notApplied" || context.rejectedThemeCommandID == nil {
+                            context.liveThemeRejection = nil
+                        }
+                    }
                     context.liveThemeWireCode = raw
                 }
                 return context
@@ -18336,7 +18371,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             if let detail = normalizedBackendErrorString(object["detail"]) {
                 var context = BackendErrorContext(detail: detail)
                 if object.count == 1, let raw = object["detail"] as? String {
-                    context.liveThemeRejection = .init(rawValue: raw)
+                    if raw != "themeVersionChanged" { context.liveThemeRejection = .init(rawValue: raw) }
                 }
                 return context
             }

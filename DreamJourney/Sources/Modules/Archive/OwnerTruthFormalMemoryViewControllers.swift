@@ -1547,6 +1547,15 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
     private let confirmButton = UIButton(type: .system)
     private var requestGeneration: UInt64 = 0
     private var isSubmitting = false
+    private var reviewed: OwnerTruthFormalMemoryRevisionCommand?
+    private var pending: OwnerTruthCandidateEditDraftStore.Draft?
+    private var pendingKey: String { "revision:" + detail.memory.id.rawValue.uuidString }
+    private var facetInputs: [OwnerTruthMemoryFacetKind: UITextField] = [:]
+    private var draftReadable = true
+    private var facetText: [OwnerTruthMemoryFacetKind: String] {
+        facetInputs.mapValues { $0.text ?? "" }
+    }
+    private let draftStore = OwnerTruthCandidateEditDraftStore.shared
     var onRevisionCommitted: (() -> Void)?
 
     init(
@@ -1572,6 +1581,33 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
         title = "更正正式记忆"
         view.backgroundColor = DJDesignTokens.Color.background
         configureView()
+        guard accountLeaseRuntime.validate(accountLease, at: .ui).allowed else {
+            failClosedForAccountChange()
+            return
+        }
+        do {
+            if let draft = try draftStore.load(candidateID: pendingKey, for: accountLease) {
+                if currentVersion.versionNumber == draft.baseProposalVersion + 1,
+                   draft.facetValues["resultHash"] == currentVersion.contentHash {
+                    try draftStore.discardReviewedLiveDraft(draft, for: accountLease)
+                    return
+                }
+                textView.text = draft.primaryValue
+                for (kind, field) in facetInputs {
+                    if let saved = draft.facetValues[kind.rawValue] { field.text = saved }
+                }
+                pending = draft
+                errorLabel.isHidden = false
+                errorLabel.text = currentVersion.versionNumber == draft.baseProposalVersion
+                    ? "上次保存结果待核实，请核对原稿。"
+                    : "记忆已有新版本，已保留旧稿，请按最新内容重新核对差异。"
+            }
+        } catch {
+            draftReadable = false
+            reviewButton.isEnabled = false
+            errorLabel.isHidden = false
+            errorLabel.text = "无法核对上次保存结果，原稿已保留。"
+        }
     }
 
     private var currentVersion: OwnerTruthFormalMemoryVersion {
@@ -1632,7 +1668,29 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
 
         view.addSubview(scrollView)
         scrollView.addSubview(stackView)
-        [explanation, textView, diffCard, errorLabel, reviewButton, confirmButton].forEach(stackView.addArrangedSubview)
+        [explanation, textView].forEach(stackView.addArrangedSubview)
+        if case .available = OwnerTruthMemoryFacetsState.resolve(
+            contentSchemaVersion: currentVersion.contentSchemaVersion, content: currentVersion.content) {
+            for kind in OwnerTruthMemoryFacetKind.allCases {
+                let existing = currentVersion.facetValues(named: kind.rawValue)
+                guard !existing.isEmpty || [.people, .time, .places].contains(kind) else { continue }
+                let field = UITextField()
+                field.borderStyle = .roundedRect
+                field.accessibilityLabel = kind.title
+                field.placeholder = kind.title
+                field.text = existing.joined(separator: "、")
+                field.addTarget(self, action: #selector(facetChanged), for: .editingChanged)
+                let label = UILabel()
+                label.font = DJDesignTokens.Font.label(13)
+                label.text = kind.title
+                let row = UIStackView(arrangedSubviews: [label, field])
+                row.spacing = 12
+                label.setContentHuggingPriority(.required, for: .horizontal)
+                stackView.addArrangedSubview(row)
+                facetInputs[kind] = field
+            }
+        }
+        [diffCard, errorLabel, reviewButton, confirmButton].forEach(stackView.addArrangedSubview)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         stackView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -1693,7 +1751,13 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
         button.addTarget(self, action: selector, for: .touchUpInside)
     }
 
+    @objc private func facetChanged() { textViewDidChange(textView) }
+
     func textViewDidChange(_ textView: UITextView) {
+        guard draftReadable, !isSubmitting else { return }
+        requestGeneration &+= 1
+        reviewed = nil
+        reviewButton.isEnabled = true
         diffCard.isHidden = true
         confirmButton.isHidden = true
         reviewButton.isHidden = false
@@ -1701,20 +1765,74 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
     }
 
     @objc private func reviewTapped() {
+        guard draftReadable, !isSubmitting else { return }
+        view.endEditing(true)
         let replacement = textView.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !replacement.isEmpty, replacement != currentVersion.summary else {
+        let corrected = currentVersion.content(replacingEditableText: replacement, editedFacets: facetText)
+        guard !replacement.isEmpty, replacement != currentVersion.summary || corrected["changedFacetKeys"] != nil else {
             errorLabel.text = replacement.isEmpty ? "更正内容不能为空。" : "内容没有变化，无需生成新版本。"
             errorLabel.isHidden = false
             return
         }
-        view.endEditing(true)
-        oldValueLabel.text = "修改前\n\(currentVersion.summary)"
-        newValueLabel.text = "修改后\n\(replacement)"
-        diffCard.isHidden = false
-        reviewButton.isHidden = true
-        confirmButton.isHidden = false
-        errorLabel.isHidden = true
-        UIAccessibility.post(notification: .layoutChanged, argument: diffCard)
+        guard accountLeaseRuntime.validate(accountLease, at: .request).allowed,
+              let vault = OwnerTruthVaultID(accountLease.vaultId) else { failClosedForAccountChange(); return }
+        let command: OwnerTruthFormalMemoryRevisionCommand
+        do {
+            let original = pending.flatMap { saved in
+                saved.baseProposalVersion == currentVersion.versionNumber && saved.baseContentHash == currentVersion.contentHash
+                    && saved.primaryValue == replacement
+                    && facetText.allSatisfy { saved.facetValues[$0.key.rawValue] == $0.value }
+                    ? saved.facetValues["command"] : nil
+            }
+            command = try OwnerTruthFormalMemoryRevisionCommand(
+                commandID: original ?? "revision-" + UUID().uuidString.lowercased(),
+                expectedVersion: currentVersion.versionNumber, expectedContentHash: currentVersion.contentHash,
+                expectedContentSchemaVersion: currentVersion.contentSchemaVersion,
+                contentSchemaVersion: currentVersion.contentSchemaVersion,
+                correctedContent: corrected, secondConfirmation: true)
+        } catch {
+            errorLabel.text = "无法核对本次修改。"; errorLabel.isHidden = false; return
+        }
+        requestGeneration &+= 1
+        let generation = requestGeneration
+        reviewButton.isEnabled = false
+        client.previewOwnerTruthFormalMemory(vaultID: vault, memoryID: detail.memory.id, command: command) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, generation == self.requestGeneration else { return }
+                self.reviewButton.isEnabled = true
+                guard self.accountLeaseRuntime.validate(self.accountLease, at: .ui).allowed else {
+                    self.failClosedForAccountChange(); return
+                }
+                do {
+                    let response = try result.get()
+                    let key = self.currentVersion.editableTextKey
+                    guard let after = response["after"] as? [String: Any],
+                          after[key] as? String == replacement else {
+                        throw OwnerTruthFormalMemoryContractError.invalidRevision("更正内容不一致")
+                    }
+                    self.reviewed = try command.bindingPreview(response, vault: vault, memory: self.detail.memory.id)
+                    self.oldValueLabel.text = "修改前\n\(self.currentVersion.summary)"
+                    self.newValueLabel.text = "修改后\n\(replacement)"
+                    let facets = after["facets"] as? [String: Any]
+                    for kind in OwnerTruthMemoryFacetKind.allCases {
+                        let old = self.currentVersion.facetValues(named: kind.rawValue)
+                        let new = (facets?[kind.rawValue] as? [[String: Any]] ?? []).compactMap { $0["value"] as? String }
+                        if old != new {
+                            self.oldValueLabel.text?.append("\n" + kind.title + "：" + old.joined(separator: "、"))
+                            self.newValueLabel.text?.append("\n" + kind.title + "：" + (new.isEmpty ? "清空" : new.joined(separator: "、")))
+                        }
+                    }
+                    self.diffCard.isHidden = false
+                    self.reviewButton.isHidden = true
+                    self.confirmButton.isHidden = false
+                    self.errorLabel.isHidden = true
+                    UIAccessibility.post(notification: .layoutChanged, argument: self.diffCard)
+                } catch {
+                    self.errorLabel.text = "无法核对变更，记忆可能已有更新，请刷新后重试。"
+                    self.errorLabel.isHidden = false
+                }
+            }
+        }
     }
 
     @objc private func confirmTapped() {
@@ -1725,25 +1843,37 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
             return
         }
         let replacement = textView.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let command: OwnerTruthFormalMemoryRevisionCommand
+        guard let command = reviewed,
+              command.correctedContent == currentVersion.content(replacingEditableText: replacement, editedFacets: facetText),
+              let hash = command.previewHash, let resultHash = command.resultHash else { return }
         do {
-            command = try OwnerTruthFormalMemoryRevisionCommand(
-                expectedVersion: currentVersion.versionNumber,
-                expectedContentHash: currentVersion.contentHash,
-                expectedContentSchemaVersion: currentVersion.contentSchemaVersion,
-                contentSchemaVersion: currentVersion.contentSchemaVersion,
-                correctedContent: currentVersion.content(replacingEditableText: replacement),
-                secondConfirmation: true
-            )
+            let saved = try draftStore.load(candidateID: pendingKey, for: accountLease)
+            guard saved == pending else { throw OwnerTruthCandidateEditDraftStore.StoreError.staleEdit }
+            var metadata = ["command": command.commandID, "hash": hash, "resultHash": resultHash]
+            for (kind, text) in facetText { metadata[kind.rawValue] = text }
+            if let saved, saved.facetValues["command"] == command.commandID && saved.facetValues != metadata {
+                throw OwnerTruthCandidateEditDraftStore.StoreError.staleEdit
+            }
+            if let saved, saved.baseProposalVersion < currentVersion.versionNumber {
+                pending = try draftStore.mergeOntoProposal(candidateID: pendingKey, baseProposalVersion: currentVersion.versionNumber,
+                    baseContentHash: currentVersion.contentHash, primaryValue: replacement, facetValues: metadata,
+                    expectedEditRevision: saved.editRevision, for: accountLease)
+            } else {
+                pending = try draftStore.save(candidateID: pendingKey, baseProposalVersion: currentVersion.versionNumber,
+                    baseContentHash: currentVersion.contentHash, primaryValue: replacement, facetValues: metadata,
+                    expectedEditRevision: saved?.editRevision ?? 0, for: accountLease)
+            }
         } catch {
-            errorLabel.text = error.localizedDescription
+            errorLabel.text = "原稿未能安全保存或已有新版本，本次未提交。"
             errorLabel.isHidden = false
             return
         }
+        let submitted = pending
         requestGeneration &+= 1
         let generation = requestGeneration
         isSubmitting = true
         textView.isEditable = false
+        facetInputs.values.forEach { $0.isEnabled = false }
         confirmButton.isEnabled = false
         confirmButton.setTitle("正在保存...", for: .normal)
         errorLabel.isHidden = true
@@ -1760,14 +1890,18 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
                 }
                 self.isSubmitting = false
                 self.textView.isEditable = true
+                self.facetInputs.values.forEach { $0.isEnabled = true }
                 self.confirmButton.isEnabled = true
                 self.confirmButton.setTitle("再次确认并保存", for: .normal)
                 switch result {
-                case .success:
+                case .success(let receipt) where receipt.supersededVersionID == self.currentVersion.id
+                     && receipt.replacementVersion == self.currentVersion.versionNumber + 1
+                     && receipt.contentHash == command.resultHash:
+                    if let submitted { try? self.draftStore.discardReviewedLiveDraft(submitted, for: self.accountLease) }
                     self.onRevisionCommitted?()
                     self.navigationController?.popViewController(animated: true)
-                case .failure(let error):
-                    self.errorLabel.text = "保存失败，记忆可能已更新。请返回刷新后再试。\n\(error.localizedDescription)"
+                default:
+                    self.errorLabel.text = "保存结果待核实。请刷新查看，重试将使用原命令。"
                     self.errorLabel.isHidden = false
                 }
             }
@@ -1777,6 +1911,8 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
     private func failClosedForAccountChange() {
         requestGeneration &+= 1
         isSubmitting = false
+        draftReadable = false
+        facetInputs.values.forEach { $0.isEnabled = false }
         textView.isEditable = false
         reviewButton.isEnabled = false
         confirmButton.isEnabled = false
@@ -2433,6 +2569,13 @@ private final class OwnerTruthFormalMemoryUIQAClient: OwnerTruthFormalMemoryClie
         } catch {
             completion(.failure(error))
         }
+    }
+
+    func previewOwnerTruthFormalMemory(
+        vaultID: OwnerTruthVaultID, memoryID: OwnerTruthRecordID, command: OwnerTruthFormalMemoryRevisionCommand,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        completion(.failure(OwnerTruthFormalMemoryContractError.invalidRevision("UIQA 未提供预览")))
     }
 
     func reviseOwnerTruthFormalMemory(

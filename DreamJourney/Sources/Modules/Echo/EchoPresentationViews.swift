@@ -229,6 +229,8 @@ struct EchoOrganizationPresentation: Equatable {
         case .pendingReview: return Self(phase: .completed, text: partial
             ? "整理完成，已存入待确认记忆\n少量内容暂未整理完成" : "整理完成，已存入待确认记忆")
         case .empty: return Self(phase: .completed, text: "整理完成，本次没有新增记忆")
+        case .terminalFailure(code: "sourceUnavailable"):
+            return Self(phase: .incomplete, text: "原记录已不可用，本次未整理")
         case .terminalFailure, .quarantined: return Self(phase: .incomplete, text: "整理暂未完成")
         case .statusUnknown, .unavailable, .syncPaused:
             return Self(phase: .organizing, text: "正在整理\n暂时无法获取进度，联网后会自动核对")
