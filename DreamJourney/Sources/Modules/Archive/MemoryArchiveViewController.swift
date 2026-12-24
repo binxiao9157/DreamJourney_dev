@@ -6912,6 +6912,10 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
     private var themeCursor: String?
     private var themeRequestID: UUID?
     private let themesEnabled: Bool
+    private let liveScope: OwnerTruthLiveReviewScope?
+    private enum ThemeRead { case waiting, loading, loaded, failed }
+    private var themeRead: ThemeRead = .waiting
+    private var failedThemeCursor: String?
     private var accountLease: AccountLease
     private let candidateClient: OwnerTruthCandidateReviewClient
     private let accountLeaseRuntime: AccountLeaseRuntimePort
@@ -6997,9 +7001,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         useCase.onReviewContextInvalidated = { [weak self, weak useCase] successor in
             DispatchQueue.main.async {
                 guard let self, self.cachedRelatedGroupReviewUseCase === useCase else { return }
-                self.themeRequestID = nil
-                self.themes = []; self.themeCursor = nil
-                self.tableView.reloadData()
+                self.clearLiveThemes()
                 self.reviewContextGeneration &+= 1
                 self.accountLease = successor
                 self.relatedGroupRequestID = nil
@@ -7029,9 +7031,11 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             OwnerTruthCandidateInboxReadContext()
         },
         pendingResultStore: OwnerTruthCandidateReviewPendingResultStoring? = nil,
-        themesEnabled: Bool = Bundle.main.object(forInfoDictionaryKey: "LiveRecoveryEnabled") as? Bool ?? false
+        themesEnabled: Bool = Bundle.main.object(forInfoDictionaryKey: "LiveRecoveryEnabled") as? Bool ?? false,
+        liveScope: OwnerTruthLiveReviewScope? = nil
     ) {
-        self.themesEnabled = themesEnabled
+        self.themesEnabled = themesEnabled || liveScope != nil
+        self.liveScope = liveScope
         self.accountLease = accountLease
         self.candidateClient = client
         self.accountLeaseRuntime = accountLeaseRuntime
@@ -7061,7 +7065,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = sourceIDFilter == nil ? "待确认记忆" : "本次待确认记忆"
+        title = liveScope != nil ? "本场待确认记忆" : (sourceIDFilter == nil ? "待确认记忆" : "本次待确认记忆")
         view.backgroundColor = DJDesignTokens.Color.background
         refreshButton.accessibilityIdentifier = "owner-truth-candidate-inbox-refresh"
         batchSelectionButton.accessibilityIdentifier = "owner-truth-candidate-inbox-batch-select"
@@ -7076,7 +7080,8 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         configureTableView()
         configureUseCase()
         render(useCase.viewState)
-        useCase.send(.refresh)
+        if liveScope == nil { useCase.send(.refresh) }
+        else { useCase.resumePendingReviewResultIfNeeded() }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -7108,7 +7113,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
             trailing: DJDesignTokens.Spacing.page
         )
 
-        titleLabel.text = "待确认记忆"
+        titleLabel.text = liveScope == nil ? "待确认记忆" : "本场待确认记忆"
         titleLabel.font = DJDesignTokens.Font.title(24)
         titleLabel.textColor = DJDesignTokens.Color.textPrimary
 
@@ -7203,7 +7208,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
                 guard let self else { return }
                 self.reviewContextGeneration &+= 1
                 self.accountLease = successor
-                if OwnerTruthLiveReviewCoverageGate.isEnabled { self.clearLiveThemes() }
+                self.clearLiveThemes()
                 self.cachedRelatedGroupReviewUseCase?.invalidate()
                 self.cachedRelatedGroupReviewUseCase = nil
                 self.relatedGroupRequestID = nil
@@ -7267,7 +7272,7 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         }
         updateBatchNavigation(isSubmitting: isSubmitting || protectsReviewWrites)
         statusLabel.text = groupPendingRecoveryStatusText(groupRecoveryState)
-            ?? statusText(for: state)
+            ?? combinedInboxStatus(state)
         statusLabel.accessibilityLabel = statusLabel.text
         verifyPendingGroupResultButton.isHidden = groupRecoveryState == .none
         verifyPendingGroupResultButton.isEnabled = groupRecoveryState == .unresolved
@@ -7276,9 +7281,16 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         formalMemoryNoticeLabel.text = formalMemoryNotice
         formalMemoryNoticeLabel.accessibilityLabel = formalMemoryNotice
         formalMemoryNoticeLabel.isHidden = formalMemoryNotice == nil
-        emptyStateLabel.text = emptyText(for: state)
+        let fullyRead = !themesEnabled || (themeRead == .loaded && themeCursor == nil)
+        if liveScope != nil {
+            emptyStateLabel.text = fullyRead && groupRecoveryState == .none ? "本场没有待确认记忆。" : nil
+        } else {
+            let showPlaceholder = fullyRead && !useCase.hasNextPage && !useCase.hasPreviousPage
+                && (!themesEnabled || state.phase == .empty || groupRecoveryState != .none)
+            emptyStateLabel.text = showPlaceholder ? emptyText(for: state) : nil
+        }
         emptyStateLabel.isHidden = !themes.isEmpty || emptyStateLabel.text == nil
-        if useCase.hasPreviousPage || useCase.hasNextPage {
+        if liveScope == nil && (useCase.hasPreviousPage || useCase.hasNextPage) {
             let footer = UIStackView(frame: CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 48))
             footer.distribution = .fillEqually
             for forward in [false, true] {
@@ -7326,6 +7338,22 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
         case .blocked:
             return "关联审核记录暂无法安全核实"
         }
+    }
+
+    private func combinedInboxStatus(_ state: OwnerTruthCandidateInboxViewState) -> String {
+        guard themesEnabled else { return statusText(for: state) }
+        let ordinary = liveScope == nil && state.phase != .empty ? statusText(for: state) : nil
+        let theme: String?
+        switch themeRead {
+        case .waiting, .loading: theme = "正在读取对话主题"
+        case .failed: theme = "对话主题暂未读取成功，请刷新重试"
+        case .loaded:
+            if !themes.isEmpty { theme = "已加载 \(themes.count) 条对话主题" }
+            else if themeCursor != nil { theme = "还有对话主题未读取" }
+            else if liveScope == nil, state.phase == .empty { return statusText(for: state) }
+            else { theme = nil }
+        }
+        return [ordinary, theme].compactMap { $0 }.joined(separator: "\n")
     }
 
     private func statusText(for state: OwnerTruthCandidateInboxViewState) -> String {
@@ -7477,9 +7505,11 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
 
     private func clearLiveThemes() {
         themeRequestID = nil
+        failedThemeCursor = nil
+        themeRead = .failed
         themes = []
         themeCursor = nil
-        tableView.reloadData()
+        render(useCase.viewState)
     }
 
     private func synchronizeLiveReviewContext() -> (allowed: Bool, refreshed: Bool) {
@@ -7489,20 +7519,21 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
     }
 
     private func refreshThemes(after: String? = nil) {
-        guard themesEnabled, let client = candidateClient as? OwnerTruthLiveThemeClient,
+        guard themesEnabled else { return }
+        guard let client = candidateClient as? OwnerTruthLiveThemeClient,
               qaGateEnabled(), accountLeaseRuntime.validate(accountLease, at: .request).allowed else {
             clearLiveThemes(); return
         }
         let request = UUID(), lease = accountLease; themeRequestID = request
-        client.fetchOwnerTruthLiveThemes(lease: lease, after: after) { [weak self] result in
+        themeRead = .loading
+        render(useCase.viewState)
+        client.fetchOwnerTruthLiveThemes(lease: lease, after: after, scope: liveScope) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.themeRequestID == request else { return }
                 let validation = self.accountLeaseRuntime.validate(lease, at: .commit)
-                if OwnerTruthLiveReviewCoverageGate.isEnabled {
-                    guard self.qaGateEnabled(), validation.allowed, !validation.sessionRotated else {
-                        self.clearLiveThemes(); return
-                    }
-                } else if !validation.allowed { return }
+                guard self.qaGateEnabled(), self.accountLease == lease, validation.allowed, !validation.sessionRotated else {
+                    self.clearLiveThemes(); return
+                }
                 self.themeRequestID = nil
                 switch result {
                 case .success(let page):
@@ -7511,14 +7542,30 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
                         return self.sourceIDFilter == nil || theme.sourceID == self.sourceIDFilter
                             || theme.members.contains(where: { $0.sourceID == self.sourceIDFilter })
                     }
-                    if after == nil { self.themes = visible }
-                    else { self.themes += visible.filter { value in !self.themes.contains { $0.binding.topicId == value.binding.topicId } } }
+                    if after == nil { self.themes = [] }
+                    for theme in visible {
+                        if let index = self.themes.firstIndex(where: { $0.binding.topicId == theme.binding.topicId }) {
+                            if theme.binding.version > self.themes[index].binding.version { self.themes[index] = theme }
+                        } else { self.themes.append(theme) }
+                    }
+                    self.themeRead = .loaded
+                    self.failedThemeCursor = nil
                     self.themeCursor = page.nextCursor
-                    self.emptyStateLabel.isHidden = !self.themes.isEmpty || self.emptyStateLabel.text == nil
-                case .failure:
-                    self.statusLabel.text = "主题记忆暂未读取成功，请稍后刷新。"
+                    if self.themes.isEmpty, let next = page.nextCursor, next > (after ?? "") {
+                        self.refreshThemes(after: next); return
+                    }
+                case .failure(let error):
+                    switch error as? DreamJourneyBackendClient.ClientError {
+                    case .accountScopeChanged, .featurePolicyDenied:
+                        self.clearLiveThemes(); return
+                    case .backendError(let status, _) where [401, 403, 404, 409].contains(status):
+                        self.clearLiveThemes(); return
+                    default: break
+                    }
+                    self.themeRead = .failed
+                    self.failedThemeCursor = after
                 }
-                self.tableView.reloadData()
+                self.render(self.useCase.viewState)
             }
         }
     }
@@ -7526,8 +7573,17 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
     @objc private func refreshTapped() {
         let context = synchronizeLiveReviewContext()
         guard context.allowed else { return }
-        refreshThemes()
-        if !context.refreshed { useCase.send(.refresh) }
+        let ordinaryFailed = liveScope == nil && (renderedState.phase == .failed || renderedState.phase == .unavailable)
+        let themeFailed = themeRead == .failed
+        if themeFailed || (!ordinaryFailed && themeRead != .loading) { refreshThemes(after: failedThemeCursor) }
+        if liveScope == nil && !context.refreshed && (ordinaryFailed || !themeFailed) { useCase.send(.refresh) }
+    }
+
+    @objc private func showAllCandidates() {
+        guard synchronizeLiveReviewContext().allowed, qaGateEnabled() else { return }
+        navigationController?.pushViewController(OwnerTruthCandidateInboxViewController(
+            accountLease: accountLease, client: candidateClient, accountLeaseRuntime: accountLeaseRuntime,
+            qaGateEnabled: qaGateEnabled, pendingResultStore: pendingResultStore, themesEnabled: true), animated: true)
     }
 
     @objc private func verifyPendingGroupResultTapped() {
@@ -7854,6 +7910,11 @@ final class OwnerTruthCandidateInboxViewController: UIViewController {
 
     private func updateBatchNavigation(isSubmitting: Bool) {
         refreshButton.isEnabled = !isSubmitting
+        if liveScope != nil {
+            navigationItem.rightBarButtonItems = [refreshButton,
+                UIBarButtonItem(title: "查看全部", style: .plain, target: self, action: #selector(showAllCandidates))]
+            return
+        }
         if isSelectingRelatedGroup {
             tableView.setEditing(true, animated: false)
             navigationItem.leftBarButtonItem = cancelBatchSelectionButton
@@ -8365,7 +8426,7 @@ extension OwnerTruthCandidateInboxViewController: UITableViewDataSource, UITable
         section == 1 && (!themes.isEmpty || themeCursor != nil) ? "对话主题" : nil
     }
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 1 ? themes.count + (themeCursor == nil ? 0 : 1) : renderedState.items.count
+        section == 1 ? themes.count + (themeCursor == nil ? 0 : 1) : (liveScope == nil ? renderedState.items.count : 0)
     }
 
     func tableView(
@@ -8408,7 +8469,11 @@ extension OwnerTruthCandidateInboxViewController: UITableViewDataSource, UITable
                 self.themes.removeAll(where: self.matchesVerifiedGroup)
                 self.render(self.useCase.viewState)
             }
-            controller.onCompleted = { [weak self] in self?.refreshThemes(); self?.useCase.send(.refresh) }
+            controller.onCompleted = { [weak self] in
+                guard let self, self.reviewContextGeneration == generation else { return }
+                self.refreshThemes()
+                if self.liveScope == nil { self.useCase.send(.refresh) }
+            }
             navigationController?.pushViewController(controller, animated: true); return
         }
         guard renderedState.items.indices.contains(indexPath.row) else {

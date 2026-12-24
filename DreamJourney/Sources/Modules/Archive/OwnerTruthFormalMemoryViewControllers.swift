@@ -157,6 +157,8 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
         isLoading = false
         refreshButton.isEnabled = true
         needsReloadOnAppearance = true
+        profile = nil
+        tableView.reloadData()
     }
 
     private var vaultID: OwnerTruthVaultID? {
@@ -168,7 +170,7 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
         refreshButton.accessibilityLabel = "刷新人物记忆归纳"
         detailsButton.accessibilityIdentifier = "owner-truth-person-memory-details"
         detailsButton.accessibilityLabel = "查看逐条已确认记忆"
-        navigationItem.rightBarButtonItems = [refreshButton]
+        navigationItem.rightBarButtonItems = [refreshButton, detailsButton]
     }
 
     private func configureTable() {
@@ -220,6 +222,7 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
     }
 
     @objc private func detailsTapped() {
+        guard detailsButton.isEnabled else { return }
         guard accountLeaseRuntime.validate(accountLease, at: .request).allowed else {
             failClosedForAccountChange()
             return
@@ -362,11 +365,22 @@ extension OwnerTruthPersonMemoryProfileViewController: UITableViewDataSource, UI
         }
         let chapterIndex = indexPath.row - 1
         let chapter = profile.lifeStory.chapters[chapterIndex]
-        cell.configure(
-            chapterNumber: chapterIndex + 1,
-            title: chapter.title,
-            text: chapter.text
-        )
+        let generation = requestGeneration
+        cell.configure(chapterNumber: chapterIndex + 1, chapter: chapter) { [weak self] index in
+            guard let self, self.requestGeneration == generation,
+                  let current = self.profile?.lifeStory.chapters[chapterIndex] else { return }
+            guard self.accountLeaseRuntime.validate(self.accountLease, at: .ui).allowed else {
+                self.failClosedForAccountChange(); return
+            }
+            let references = current.references
+            guard references.indices.contains(index) else { return }
+            let reference = references[index]
+            let detail = OwnerTruthFormalMemoryDetailViewController(accountLease: self.accountLease,
+                memoryID: reference.memory, referencedVersionID: reference.version,
+                client: self.formalMemoryClient, accountLeaseRuntime: self.accountLeaseRuntime)
+            detail.onRevisionCommitted = { [weak self] in self?.needsReloadOnAppearance = true }
+            self.navigationController?.pushViewController(detail, animated: true)
+        }
         return cell
     }
 }
@@ -444,6 +458,7 @@ private final class OwnerTruthLifeStoryChapterCell: UITableViewCell {
     static let reuseIdentifier = "OwnerTruthLifeStoryChapterCell"
 
     private let chapterLabel = UILabel()
+    private let evidenceButton = UIButton(type: .system)
     private let titleLabel = UILabel()
     private let bodyLabel = UILabel()
     private let divider = UIView()
@@ -465,7 +480,14 @@ private final class OwnerTruthLifeStoryChapterCell: UITableViewCell {
         bodyLabel.numberOfLines = 0
 
         divider.backgroundColor = DJDesignTokens.Color.divider.withAlphaComponent(0.55)
-        let stack = UIStackView(arrangedSubviews: [divider, chapterLabel, titleLabel, bodyLabel])
+        evidenceButton.accessibilityIdentifier = "owner-truth-chapter-evidence"
+        evidenceButton.contentHorizontalAlignment = .leading
+        evidenceButton.setTitle("核对依据", for: .normal)
+        evidenceButton.tintColor = DJDesignTokens.Color.accentDeep
+        let hitTarget = evidenceButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        hitTarget.priority = UILayoutPriority(999) // Let the stack collapse chapters without a paragraph binding.
+        hitTarget.isActive = true
+        let stack = UIStackView(arrangedSubviews: [divider, chapterLabel, titleLabel, bodyLabel, evidenceButton])
         stack.axis = .vertical
         stack.alignment = .fill
         stack.spacing = 12
@@ -498,11 +520,23 @@ private final class OwnerTruthLifeStoryChapterCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(chapterNumber: Int, title: String, text: String) {
+    func configure(chapterNumber: Int, chapter: OwnerTruthPersonLifeStoryChapter, open: @escaping (Int) -> Void) {
         chapterLabel.text = "第 \(chapterNumber) 章"
-        titleLabel.text = title
-        bodyLabel.attributedText = lifeStoryAttributedText(text, fontSize: 18)
-        accessibilityLabel = "第 \(chapterNumber) 章，\(title)，\(text)"
+        titleLabel.text = chapter.title
+        bodyLabel.attributedText = lifeStoryAttributedText(chapter.text, fontSize: 18)
+        evidenceButton.accessibilityLabel = "核对第 \(chapterNumber) 章依据"
+        let references = chapter.references
+        evidenceButton.isHidden = references.isEmpty
+        evidenceButton.removeAction(identifiedBy: .init("chapter-reference"), for: .touchUpInside)
+        evidenceButton.showsMenuAsPrimaryAction = references.count > 1
+        evidenceButton.menu = nil
+        if references.count == 1 {
+            evidenceButton.addAction(UIAction(identifier: .init("chapter-reference")) { _ in open(0) }, for: .touchUpInside)
+        } else if references.count > 1 {
+            evidenceButton.menu = UIMenu(children: references.enumerated().map { index, reference in
+                UIAction(title: "第 \(reference.paragraph + 1) 段 · 依据 \(index + 1)") { _ in open(index) }
+            })
+        }
     }
 }
 
@@ -1250,6 +1284,7 @@ extension OwnerTruthFormalMemoryListViewController: UITableViewDataSource, UITab
 final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
     private let accountLease: AccountLease
     private let memoryID: OwnerTruthRecordID
+    private let referencedVersionID: OwnerTruthRecordID?
     private let client: OwnerTruthFormalMemoryClient
     private let accountLeaseRuntime: AccountLeaseRuntimePort
     private let readContextFactory: (OwnerTruthReadResource) -> OwnerTruthReadContext
@@ -1271,6 +1306,7 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
     init(
         accountLease: AccountLease,
         memoryID: OwnerTruthRecordID,
+        referencedVersionID: OwnerTruthRecordID? = nil,
         client: OwnerTruthFormalMemoryClient = DreamJourneyBackendClient.shared,
         accountLeaseRuntime: AccountLeaseRuntimePort = AccountLeaseRuntime.shared,
         readContextFactory: @escaping (OwnerTruthReadResource) -> OwnerTruthReadContext = {
@@ -1280,6 +1316,7 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
     ) {
         self.accountLease = accountLease
         self.memoryID = memoryID
+        self.referencedVersionID = referencedVersionID
         self.client = client
         self.accountLeaseRuntime = accountLeaseRuntime
         self.readContextFactory = readContextFactory
@@ -1322,6 +1359,9 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
     }
 
     private func configureReadLifecycle() {
+        for name: Notification.Name in [.djAccountLifecycleWillTeardown, .djUserDidLogout, .djRecoveryAuthorityEpochDidChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(authorityChanged), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(applicationDidEnterBackground),
@@ -1357,6 +1397,11 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
         if isViewLoaded {
             showReadStatus("返回页面后将重新读取正式记忆。")
         }
+    }
+
+    @objc private nonisolated func authorityChanged() {
+        if Thread.isMainThread { MainActor.assumeIsolated { failClosedForAccountChange() } }
+        else { DispatchQueue.main.async { [weak self] in self?.failClosedForAccountChange() } }
     }
 
     private func configureView() {
@@ -1427,6 +1472,12 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
                 self.activeReadHandle = nil
                 switch outcome.result {
                 case .success(let detail):
+                    guard detail.vaultID == vaultID, detail.memory.id == self.memoryID,
+                          self.referencedVersionID.map({ id in detail.versions.contains { $0.id == id } }) ?? true else {
+                        self.detail = nil
+                        self.showReadStatus("本章引用的版本已不可见，请返回刷新人生记录。")
+                        return
+                    }
                     self.detail = detail
                     self.render(detail)
                     logOwnerTruthReadUICommit(
@@ -1457,6 +1508,12 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
             stackView.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
+        if let referencedVersionID, let reference = detail.versions.first(where: { $0.id == referencedVersionID }) {
+            statusLabel.text = reference.id == detail.memory.currentVersion.id
+                ? "本章引用的是当前版本"
+                : "本章引用第 \(reference.versionNumber) 版，内容已更正，请返回刷新人生记录。"
+            stackView.addArrangedSubview(statusLabel)
+        }
         stackView.addArrangedSubview(sectionCard(
             title: detail.memory.currentVersion.summary,
             lines: [
@@ -1486,7 +1543,7 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
             historyStack.addArrangedSubview(heading)
             for version in history {
                 historyStack.addArrangedSubview(sectionCard(
-                    title: "第 \(version.versionNumber) 版",
+                    title: "第 \(version.versionNumber) 版" + (version.id == referencedVersionID ? " · 本章引用" : ""),
                     lines: [version.summary, version.createdAt.formalMemoryDateText],
                     accessibilityIdentifier: "owner-truth-formal-memory-history-version"
                 ))
@@ -1588,6 +1645,7 @@ final class OwnerTruthFormalMemoryDetailViewController: UIViewController {
         activeReadID = nil
         requestGeneration &+= 1
         detail = nil
+        needsReloadOnAppearance = false
         showReadStatus("账号已变化，请返回后重新进入正式记忆。")
         navigationItem.rightBarButtonItems = []
     }

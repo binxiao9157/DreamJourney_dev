@@ -430,6 +430,12 @@ struct OwnerTruthPersonLifeStoryChapter: Equatable, Sendable, Identifiable {
               ) else {
             throw OwnerTruthFormalMemoryContractError.invalidProfile("人生篇章正文或来源引用无效")
         }
+        let bindings = Dictionary(uniqueKeysWithValues: zip(memoryIDs, versionIDs))
+        guard paragraphEvidence.allSatisfy({ evidence in
+            zip(evidence.supportingMemoryIDs, evidence.supportingMemoryVersionIDs).allSatisfy {
+                bindings[$0.0] == $0.1
+            }
+        }) else { throw OwnerTruthFormalMemoryContractError.invalidProfile("段落与篇章引用的记忆版本不一致") }
         self.id = id
         self.title = title
         self.text = text
@@ -438,6 +444,16 @@ struct OwnerTruthPersonLifeStoryChapter: Equatable, Sendable, Identifiable {
         self.supportingMemoryVersionIDs = versionIDs
         self.facets = facets
         self.paragraphEvidence = paragraphEvidence
+    }
+
+    // Never infer paragraph attribution from the order of chapter-level IDs.
+    var references: [(paragraph: Int, memory: OwnerTruthRecordID, version: OwnerTruthRecordID)] {
+        if paragraphEvidence.isEmpty && paragraphs.count == 1 {
+            return zip(supportingMemoryIDs, supportingMemoryVersionIDs).map { (0, $0, $1) }
+        }
+        return paragraphEvidence.flatMap { item in
+            zip(item.supportingMemoryIDs, item.supportingMemoryVersionIDs).map { (item.paragraphIndex, $0, $1) }
+        }
     }
 }
 

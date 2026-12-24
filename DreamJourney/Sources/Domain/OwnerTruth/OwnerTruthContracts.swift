@@ -16641,6 +16641,21 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
     // shares a transaction lock; no cached envelope can overwrite a newer ACK.
     private static let transactionLocks = (0..<64).map { _ in NSLock() }
     private let lock: NSLock
+    // Keep only body-free discovery metadata. A changed or unreadable file
+    // must be validated again; this index never authorizes a replay or write.
+    private struct DiscoveryStamp: Equatable {
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+    }
+    private var discoveryIndex: [URL: (DiscoveryStamp, OwnerTruthInterviewLiveTurnOutboxSnapshot)] = [:]
+    private func discoveryStamp(_ url: URL) -> DiscoveryStamp? {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              let inode = attrs[.systemFileNumber] as? NSNumber,
+              let size = attrs[.size] as? NSNumber,
+              let date = attrs[.modificationDate] as? Date else { return nil }
+        return DiscoveryStamp(inode: inode.uint64Value, size: size.uint64Value, modified: date)
+    }
     /// Optional in-memory measurement sink; callers must not perform synchronous I/O here.
     private let costObservation: ((String, Double, Int) -> Void)?
     private func measured<T>(_ stage: String, bytes: Int = 0, _ work: () throws -> T) rethrows -> T {
@@ -16914,7 +16929,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             if let recovery {
                 guard state == .committed, command.recoveryProtocol == recovery.protocol,
                       command.sessionID.rawValue == recovery.sessionId, recovery.generation == 1,
-                      recovery.version >= (envelope.recoveryProgress?.version ?? 0) else {
+                      envelope.recoveryProgress.map({ recovery.canFollow($0) }) ?? true else {
                     throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
                 }
                 envelope.acceptedRecoveryProtocol = recovery.protocol
@@ -17329,6 +17344,8 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             var envelope = try read(from: url, accountLease: accountLease, productSessionID: normalized)
             guard envelope.acceptedRecoveryProtocol == progress.protocol,
                   envelope.preparedStartCommand?.sessionID.rawValue == progress.sessionId,
+                  progress.sessionBinding.map({ $0.productSessionId == normalized &&
+                      $0.threadId == envelope.preparedStartCommand?.threadID.rawValue }) ?? true,
                   progress.generation == 1,
                   progress.version >= (envelope.recoveryProgress?.version ?? 0),
                   progress.snapshotRevision >= (envelope.recoveryProgress?.snapshotRevision ?? 0) else {
@@ -17337,15 +17354,10 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             // A status read cannot undo an immutable final boundary or a
             // publication already observed at the same snapshot revision.
             if let old = envelope.recoveryProgress {
-                if let final = old.finalSequence, progress.finalSequence != final {
+                guard progress.canFollow(old) else {
                     throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
                 }
-                if let publication = old.publication,
-                   publication.state != "pending",
-                   progress.publication?.snapshotRevision == publication.snapshotRevision,
-                   progress.publication != publication {
-                    throw OwnerTruthInterviewLiveTurnOutboxError.invalidPersistenceEnvelope
-                }
+                if progress == old || (old.state == .frozen && progress.sameObservation(as: old)) { return }
             }
             envelope.recoveryProgress = progress
             envelope.updatedAt = now()
@@ -17661,9 +17673,9 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         scan(for: accountLease).snapshots
     }
 
-    func scan(for accountLease: AccountLease) -> ScanResult {
-        lock.lock()
-        defer { lock.unlock() }
+    func scan(for accountLease: AccountLease, discovery: Bool = false) -> ScanResult {
+        if !discovery { lock.lock() }
+        defer { if !discovery { lock.unlock() } }
         let urls: [URL]
         do {
             urls = try fileManager.contentsOfDirectory(at: scopeDirectoryURL(accountLease: accountLease),
@@ -17674,17 +17686,35 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         }
         var unreadable = 0, invalid = 0
         var snapshots: [OwnerTruthInterviewLiveTurnOutboxSnapshot] = []
+        let digest = Self.scopeDigest(for: accountLease)
+        if discovery {
+            let files = Set(urls)
+            lock.withLock { discoveryIndex = discoveryIndex.filter { files.contains($0.key) } }
+        }
         for url in urls {
+            let stamp = discovery ? discoveryStamp(url) : nil
+            if let stamp, let cached = lock.withLock({ discoveryIndex[url] }), cached.0 == stamp {
+                snapshots.append(cached.1)
+                continue
+            }
+            // Writes replace files atomically. Decode outside the writer lock.
             guard let data = try? Data(contentsOf: url) else { unreadable += 1; continue }
             guard let envelope = try? Self.decoder().decode(Envelope.self, from: data),
                   envelope.schemaVersion == Self.schemaVersion,
-                  envelope.scopeDigest == Self.scopeDigest(for: accountLease),
+                  envelope.scopeDigest == digest,
                   url.lastPathComponent == fileURL(accountLease: accountLease, productSessionID: envelope.productSessionID).lastPathComponent,
                   measured("readValidation", { Self.isValid(envelope) }) else {
                 invalid += 1
                 continue
             }
-            snapshots.append(Self.snapshot(from: envelope))
+            let snapshot = Self.snapshot(from: envelope)
+            if let stamp {
+                guard discoveryStamp(url) == stamp else { unreadable += 1; continue }
+                if snapshot.pendingTurns.isEmpty && snapshot.frozenAppendCommands.isEmpty {
+                    lock.withLock { discoveryIndex[url] = (stamp, snapshot) }
+                }
+            }
+            snapshots.append(snapshot)
         }
         return ScanResult(snapshots: snapshots.sorted { $0.productSessionID < $1.productSessionID },
                           unreadable: unreadable, invalid: invalid)
@@ -17977,13 +18007,6 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
                       && Set(member.handledIngressOrdinals ?? [member.ingressOrdinal])
                         .contains(member.ingressOrdinal)
               }),
-              canonicalTurns.allSatisfy({ turn in
-                  canonicalMembers.contains(where: {
-                      $0.canonicalTurnID == turn.canonicalTurnID
-                          && $0.role == turn.role
-                          && $0.captureOrdinal == turn.captureOrdinal
-                  })
-              }),
               captureOrdinals == captureOrdinals.sorted(),
               Set(captureOrdinals).count == captureOrdinals.count,
               Set(deliveredCanonicalIDs).count == deliveredCanonicalIDs.count else {
@@ -17992,6 +18015,10 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         // Build once after uniqueness validation. Each SDK handoff otherwise
         // reconstructs its member's full ordinal set during every read/write/readback.
         let memberByID = Dictionary(uniqueKeysWithValues: canonicalMembers.map { ($0.canonicalTurnID, $0) })
+        guard canonicalTurns.allSatisfy({ turn in
+            guard let member = memberByID[turn.canonicalTurnID] else { return false }
+            return member.role == turn.role && member.captureOrdinal == turn.captureOrdinal
+        }) else { return false }
         let ingressByID = Dictionary(uniqueKeysWithValues: canonicalMembers.map {
             ($0.canonicalTurnID, Set($0.handledIngressOrdinals ?? [$0.ingressOrdinal]))
         })
@@ -27067,6 +27094,7 @@ struct OwnerTruthLiveRecoveryProgress: Codable, Equatable, Sendable {
         let state: String
         let themeCount: Int
         var isPartial: Bool? = nil
+        var completeness: String? = nil
         var failureCode: String? = nil
     }
     struct SessionBinding: Codable, Equatable, Sendable {
@@ -27087,6 +27115,50 @@ struct OwnerTruthLiveRecoveryProgress: Codable, Equatable, Sendable {
     }
     var backlog: Backlog? = nil
     var publication: Publication? = nil
+    var pendingSnapshot: Bool? = nil
+
+    var currentPublication: Publication? {
+        guard state == .frozen, pendingSnapshot != true, publication?.snapshotRevision == snapshotRevision else { return nil }
+        return publication
+    }
+    var hasGaps: Bool {
+        !missingRanges.isEmpty || currentPublication?.completeness == "partial" ||
+            (publication?.snapshotRevision == snapshotRevision && publication?.completeness == nil &&
+                publication?.isPartial == true && pendingSnapshot != true)
+    }
+    var publicationComplete: Bool {
+        guard let published = currentPublication, ["published", "noChange"].contains(published.state),
+              !hasGaps, endPositionKnown, finalSequence == continuousSequence,
+              rangeOffset == 0, !rangePageTruncated, published.isPartial != true else { return false }
+        return published.completeness == nil || published.completeness == "complete"
+    }
+    var observationSettled: Bool { publicationComplete || currentPublication?.state == "failed" }
+
+    func canFollow(_ old: Self) -> Bool {
+        guard sessionId == old.sessionId, generation == old.generation,
+              version >= old.version, snapshotRevision >= old.snapshotRevision,
+              old.finalSequence == nil || finalSequence == old.finalSequence else { return false }
+        if let prior = old.sessionBinding, let binding = sessionBinding {
+            guard binding.productSessionId == prior.productSessionId, binding.threadId == prior.threadId,
+                  binding.authorityEpoch == prior.authorityEpoch,
+                  binding.threadVersion >= prior.threadVersion, binding.sessionVersion >= prior.sessionVersion else { return false }
+        }
+        if snapshotRevision == old.snapshotRevision {
+            if old.pendingSnapshot == true && pendingSnapshot != true { return false }
+            if let previous = old.currentPublication, ["published", "noChange"].contains(previous.state) {
+                guard pendingSnapshot == true || (currentPublication?.state == previous.state &&
+                    currentPublication?.themeCount == previous.themeCount) else { return false }
+                if old.publicationComplete && !publicationComplete && version == old.version { return false }
+            }
+        }
+        return true
+    }
+    func sameObservation(as old: Self) -> Bool {
+        // Observation deadlines and server timestamps change even on read-only polls.
+        var copy = self
+        copy.observationBudget = old.observationBudget
+        return copy == old
+    }
     struct ObservationBudget: Codable, Equatable, Sendable {
         let serverTime: String
         let leaseDeadline: String
@@ -27148,6 +27220,7 @@ struct OwnerTruthLiveRecoveryProgress: Codable, Equatable, Sendable {
             guard publication.snapshotRevision > 0,
                   publication.snapshotRevision <= decoded.snapshotRevision,
                   ["pending", "published", "noChange", "failed"].contains(publication.state),
+                  ["partial", "unverified", "complete"].contains(publication.completeness ?? "unverified"),
                   publication.themeCount >= 0,
                   publication.state != "published" || publication.themeCount > 0 else { throw invalid() }
         }
@@ -27273,6 +27346,46 @@ struct OwnerTruthLiveTheme: Equatable, Sendable {
         return payload
     }
 }
+struct OwnerTruthLiveReviewScope: Equatable, Sendable {
+    let sessionId: UUID
+    let generation: Int
+    let snapshotRevision: Int
+    init?(_ progress: OwnerTruthLiveRecoveryProgress) {
+        guard let publication = progress.currentPublication,
+              ["published", "noChange"].contains(publication.state) else { return nil }
+        sessionId = progress.sessionId
+        generation = progress.generation
+        snapshotRevision = publication.snapshotRevision
+    }
+    var query: String {
+        "sessionId=\(sessionId.uuidString)&generation=\(generation)&snapshotRevision=\(snapshotRevision)"
+    }
+    var payload: [String: Any] {
+        ["sessionId": sessionId.uuidString, "generation": generation, "snapshotRevision": snapshotRevision]
+    }
+    func validate(_ response: [String: Any]) throws {
+        guard UUID(uuidString: response["sessionId"] as? String ?? "") == sessionId,
+              response["generation"] as? Int == generation,
+              response["snapshotRevision"] as? Int == snapshotRevision else {
+            throw OwnerTruthRemoteContractError.invalidInbox("Review scope changed")
+        }
+    }
+}
+
+struct OwnerTruthLiveReviewStatus: Equatable {
+    enum IndexState: String { case none, syncing, ready, failed }
+    let pendingCount: Int
+    let indexState: IndexState
+    init(_ object: [String: Any], scope: OwnerTruthLiveReviewScope) throws {
+        try scope.validate(object)
+        guard let count = object["pendingCount"] as? Int, count >= 0,
+              let index = IndexState(rawValue: object["indexState"] as? String ?? "") else {
+            throw OwnerTruthRemoteContractError.invalidInbox("Invalid review status")
+        }
+        pendingCount = count; indexState = index
+    }
+}
+
 struct OwnerTruthLiveThemePage {
     let themes: [OwnerTruthLiveTheme]
     let nextCursor: String?
@@ -27295,7 +27408,8 @@ struct OwnerTruthLiveThemePage {
     }
 }
 protocol OwnerTruthLiveThemeClient: OwnerTruthCandidateReviewClient {
-    func fetchOwnerTruthLiveThemes(lease: AccountLease, after: String?, completion: @escaping (Result<OwnerTruthLiveThemePage, Error>) -> Void)
+    func fetchOwnerTruthLiveThemes(lease: AccountLease, after: String?, scope: OwnerTruthLiveReviewScope?,
+        completion: @escaping (Result<OwnerTruthLiveThemePage, Error>) -> Void)
     func previewOwnerTruthLiveTheme(lease: AccountLease, theme: OwnerTruthLiveTheme, commandID: String,
         edits: [String: String], rejecting: Bool, completion: @escaping (Result<OwnerTruthMemoryChangeSetGroupProposal, Error>) -> Void)
     func confirmOwnerTruthLiveTheme(lease: AccountLease, theme: OwnerTruthLiveTheme, commandID: String,
@@ -27307,25 +27421,35 @@ protocol OwnerTruthLiveThemeClient: OwnerTruthCandidateReviewClient {
 /// Progress and pressure are independent. A growing healthy conversation must
 /// not be stopped merely because it has reached a particular duration.
 struct OwnerTruthLiveBackpressureMonitor {
+    private var lastSample: Date?
+    private var lastReceived: Date?
     private var lastClientValue: Int?
     private var lastServerValue: Int?
     private var clientStalledSince: Date?
     private var serverStalledSince: Date?
     private(set) var didStop = false
     mutating func observe(now: Date, acknowledged: Int, oldestClientAge: TimeInterval?,
-                          backlog: OwnerTruthLiveRecoveryProgress.Backlog?) -> Bool {
+                          backlog: OwnerTruthLiveRecoveryProgress.Backlog?, sampledAt: Date? = nil) -> Bool {
         guard !didStop else { return false }
         if lastClientValue != acknowledged { clientStalledSince = nil; lastClientValue = acknowledged }
         if (oldestClientAge ?? 0) > 30 { if clientStalledSince == nil { clientStalledSince = now } }
         else { clientStalledSince = nil }
-        if let backlog {
+        var exhausted = false
+        if let backlog, let sampledAt, sampledAt > (lastSample ?? .distantPast) {
+            if let lastReceived, let lastSample,
+               !(0...40).contains(now.timeIntervalSince(lastReceived)) || sampledAt.timeIntervalSince(lastSample) > 40 {
+                serverStalledSince = nil
+            }
+            lastSample = sampledAt
+            lastReceived = now
+            exhausted = backlog.budgetExhausted
             if lastServerValue != backlog.completedUnits { serverStalledSince = nil; lastServerValue = backlog.completedUnits }
             if backlog.pendingUnits > 0 && backlog.oldestAgeSeconds > 120 {
                 if serverStalledSince == nil { serverStalledSince = now }
             } else { serverStalledSince = nil }
-        }
+        } else { serverStalledSince = nil }
         let stalled = [clientStalledSince, serverStalledSince].compactMap { $0 }.contains { now.timeIntervalSince($0) >= 60 }
-        didStop = stalled || backlog?.budgetExhausted == true
+        didStop = stalled || exhausted
         return didStop
     }
 }

@@ -1676,9 +1676,10 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNil(state.afterPlaybackDrained(now: 2))
     }
 
-    private func makePublicationDiscoveryStore(lease: AccountLease, root: URL) throws -> OwnerTruthInterviewLiveTurnOutboxStore {
-        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
-        let product = "auto-discovery-published"
+    private func makePublicationDiscoveryStore(lease: AccountLease, root: URL,
+        product: String = "auto-discovery-published", state: String = "published",
+        createdAt: Date = Date()) throws -> OwnerTruthInterviewLiveTurnOutboxStore {
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root, now: { createdAt })
         let start = try OwnerTruthInterviewNaturalInputStartCommand(commandID: "start",
             threadID: OwnerTruthRecordID(rawValue: UUID()), sessionID: OwnerTruthRecordID(rawValue: UUID()),
             entryMode: .live, productSessionID: product, recoveryProtocol: "live-recovery-v1")
@@ -1687,8 +1688,106 @@ final class OwnerTruthContractsTests: XCTestCase {
         _ = try store.markStartDispatchState(.committed, command: start, for: lease, productSessionID: product)
         try store.acceptRecoveryProtocol("live-recovery-v1", sessionID: start.sessionID, for: lease, productSessionID: product)
         _ = try store.requestClose(for: lease, productSessionID: product)
-        try store.saveRecoveryProgress(publicationUIProgress(session: start.sessionID), for: lease, productSessionID: product)
+        try store.saveRecoveryProgress(publicationUIProgress(state: state, session: start.sessionID), for: lease, productSessionID: product)
         return OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+    }
+
+    @MainActor
+    func testPhaseFourBackgroundDiscoveryIndexesSettledScenesAndRebuildsChangedEntries() async throws {
+        let runtime = AccountLeaseRuntime.shared, previous = UserManager.shared.currentUser
+        runtime.updateAuthorityEpoch("discovery-cost")
+        runtime.publish(session: accountSession(subjectId: "discovery-cost", vaultId: "discovery-vault", generation: 1, generationID: UUID()))
+        UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: "discovery-cost", nickname: "Synthetic", phone: ""))
+        defer { UserManager.shared.setSyntheticCurrentUserForTesting(previous); runtime.publish(session: nil) }
+        let lease = try XCTUnwrap(runtime.capture(forSubjectId: "discovery-cost"))
+        for count in [0, 10, 100] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            for n in 0..<count {
+                _ = try makePublicationDiscoveryStore(lease: lease, root: root, product: "scene-\(n)")
+            }
+            var reads = 0, mainReads = 0
+            let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root, costObservation: { stage, _, _ in
+                if stage == "readValidation" {
+                    reads += 1
+                    if Thread.isMainThread { mainReads += 1 }
+                }
+            })
+            let controller = EchoViewController()
+            controller.configurePublicationDiscoveryForTesting(store: store, lease: lease) { _, run in DispatchWorkItem(block: run) }
+            var returned: [Double] = [], completed: [Double] = []
+            for _ in 0..<20 {
+                let start = ProcessInfo.processInfo.systemUptime
+                controller.startPublicationDiscoveryForTesting()
+                controller.startPublicationDiscoveryForTesting()
+                returned.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                let drained = expectation(description: "coalesced")
+                controller.drainPublicationDiscoveryForTesting { drained.fulfill() }
+                await fulfillment(of: [drained], timeout: 3)
+                completed.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            }
+            XCTAssertEqual(reads, count)
+            XCTAssertEqual(mainReads, 0)
+            print("DISCOVERY scenes=\(count) reads=\(reads) mainReads=\(mainReads) returnMs=\(returned.sorted()[9])/\(returned.sorted()[18]) doneMs=\(completed.sorted()[9])/\(completed.sorted()[18])")
+            if count > 0 {
+                let scope = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first)
+                let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: scope, includingPropertiesForKeys: nil).first)
+                try Data([0]).write(to: file, options: .atomic)
+                let scan = store.scan(for: lease, discovery: true)
+                XCTAssertEqual(scan.invalid, 1)
+                XCTAssertEqual(scan.snapshots.count, count - 1)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            }
+        }
+    }
+
+    @MainActor
+    func testPhaseFourRecentCompletionsDoNotHideOlderWorkOrRewriteProgress() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        defer { runtime.publish(session: nil) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = Date().addingTimeInterval(-60)
+        _ = try makePublicationDiscoveryStore(lease: lease, root: root, product: "older", state: "pending", createdAt: base)
+        _ = try makePublicationDiscoveryStore(lease: lease, root: root, product: "done", createdAt: base.addingTimeInterval(10))
+        let store = try makePublicationDiscoveryStore(lease: lease, root: root, product: "newest", state: "noChange",
+            createdAt: base.addingTimeInterval(20))
+        let original = try XCTUnwrap(store.load(for: lease, productSessionID: "newest"))
+        let page = EchoViewController()
+        page.bindPublicationPageForTesting(lease: lease, productSessionID: "newest")
+        for _ in 0..<4 {
+            page.discoverPublicationForTesting(store: store, lease: lease)
+            try store.saveRecoveryProgress(XCTUnwrap(original.recoveryProgress), for: lease, productSessionID: "newest")
+        }
+        XCTAssertEqual(page.publicationIDsForTesting, ["older", "newest"])
+        XCTAssertEqual(try store.load(for: lease, productSessionID: "newest")?.updatedAt, original.updatedAt)
+        var foreign = try XCTUnwrap(original.recoveryProgress)
+        foreign.sessionBinding = .init(threadId: UUID(), sessionVersion: 1, threadVersion: 1,
+            authorityEpoch: 1, state: "active", boundary: "open", productSessionId: "older")
+        XCTAssertThrowsError(try store.saveRecoveryProgress(foreign, for: lease, productSessionID: "newest"))
+    }
+
+    func testPhaseFourLongTranscriptKeepsExactMembershipAfterReopen() throws {
+        let (_, lease) = try makeActiveRuntime()
+        for count in [100, 1000] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+            for first in stride(from: 1, through: count, by: 32) {
+                let batch: [OwnerTruthInterviewLiveTurnOutboxStore.CanonicalWrite] = (first...min(first+31, count)).map { n in
+                    .event(NativeLiveCanonicalTranscriptEvent(canonicalTurnID: "turn-\(n)", role: .owner, text: "合成事实\(n)",
+                        finality: .complete, observationID: "observation-\(n)", ingressOrdinal: UInt64(n),
+                        sealing: .observeAndSeal, capturedAt: Date(timeIntervalSince1970: Double(n))))
+                }
+                let result = try store.persistCanonicalBatch(batch, for: lease, productSessionID: "long")
+                XCTAssertEqual(result.committedCount, batch.count)
+            }
+            let rebuilt = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+            let snapshot = try XCTUnwrap(rebuilt.scan(for: lease, discovery: true).snapshots.first)
+            XCTAssertEqual(snapshot.canonicalCoverageSummary.registeredMemberCount, count)
+            XCTAssertEqual(snapshot.pendingTurns.count, count)
+            XCTAssertEqual(snapshot.canonicalConflictCount, 0)
+        }
     }
 
     @MainActor
@@ -1978,7 +2077,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         controller.bindPublicationPageForTesting(lease: lease, productSessionID: "partial")
         controller.observePublicationForTesting(partial, productSessionID: "partial", lease: lease)
         XCTAssertEqual(controller.liveMemoryCapturePresentationForTesting().statusText,
-            "整理完成，已存入待确认记忆\n少量内容暂未整理完成")
+            "部分整理完成，仍有内容待补齐")
     }
 
     @MainActor
@@ -2234,9 +2333,10 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(controller.redesignedPresentationForTesting.recordCount, 12)
     }
 
-    func testEchoRedesignUnknownIsNotFailureAndPartialPublicationIsComplete() {
+    func testEchoRedesignUnknownIsNotFailureAndPartialPublicationIsIncomplete() {
         XCTAssertEqual(EchoOrganizationPresentation.capture(.statusUnknown)?.phase, .organizing)
-        XCTAssertEqual(EchoOrganizationPresentation.capture(.pendingReview, partial: true)?.phase, .completed)
+        XCTAssertEqual(EchoOrganizationPresentation.capture(.pendingReview, partial: true)?.phase, .incomplete)
+        XCTAssertFalse(EchoOrganizationPresentation.capture(.empty, partial: true)!.text.contains("没有新增"))
         XCTAssertEqual(EchoOrganizationPresentation.capture(.empty)?.text, "整理完成，本次没有新增记忆")
         XCTAssertEqual(EchoOrganizationPresentation.capture(.terminalFailure(code: "failed"))?.phase, .incomplete)
         XCTAssertFalse(EchoOrganizationPresentation.capture(.unavailable)!.text.contains("已保存"))
@@ -2951,6 +3051,9 @@ final class OwnerTruthContractsTests: XCTestCase {
             return try XCTUnwrap(result).get()
         }
         let backend = makeClient()
+        let configRead: BackendRuntimeConfig = try waitResult { backend.fetchRuntimeConfig(completion: $0) }
+        XCTAssertTrue(configRead.liveRecoveryProtocols.contains("live-recovery-v1"))
+        XCTAssertTrue(runtime.validate(lease, at: .request).allowed, "Harness must match live server authority")
         for scene in try XCTUnwrap(config["scenes"] as? [[String: Any]]) {
             let name = try XCTUnwrap(scene["name"] as? String)
             let texts = try XCTUnwrap(scene["texts"] as? [String])
@@ -3007,14 +3110,23 @@ final class OwnerTruthContractsTests: XCTestCase {
             }
             _ = try cap15ControlRequest(baseURL: baseURL, path: "/__recovery/\(name)/verify", method: "POST",
                 payload: ["productSessionId": product, "ledger": ledger], expectedStatusCode: 200)
-            let page: OwnerTruthLiveThemePage = try waitResult { backend.fetchOwnerTruthLiveThemes(lease: lease, after: nil, completion: $0) }
+            let progress = try XCTUnwrap(coordinator.publicationProgress)
+            XCTAssertTrue(progress.publicationComplete)
+            let scope = try XCTUnwrap(OwnerTruthLiveReviewScope(progress))
+            func status() throws -> OwnerTruthLiveReviewStatus {
+                try waitResult { backend.liveReviewStatus(lease: lease, scope: scope, retryIndex: false, completion: $0) }
+            }
+            XCTAssertEqual(try status().pendingCount, count)
+            let page: OwnerTruthLiveThemePage = try waitResult {
+                backend.fetchOwnerTruthLiveThemes(lease: lease, after: nil, scope: scope, completion: $0)
+            }
             XCTAssertEqual(page.themes.count, count); XCTAssertNil(page.nextCursor)
             guard page.themes.count == count, page.themes.flatMap(\.members).map(\.statement).sorted() == expected else {
                 XCTFail("Candidate facts/theme partition differ from independent truth for \(name)"); return
             }
             let inbox = OwnerTruthCandidateInboxViewController(accountLease: lease, client: backend,
                 accountLeaseRuntime: runtime, qaGateEnabled: { true },
-                pendingResultStore: OwnerTruthCandidateReviewTransientPendingResultStore(), themesEnabled: true)
+                pendingResultStore: OwnerTruthCandidateReviewTransientPendingResultStore(), liveScope: scope)
             inbox.loadViewIfNeeded(); inbox.beginAppearanceTransition(true, animated: false); inbox.endAppearanceTransition()
             func findTable(_ view: UIView) -> UITableView? {
                 if let table = view as? UITableView { return table }
@@ -3052,6 +3164,7 @@ final class OwnerTruthContractsTests: XCTestCase {
                 }
             }
             XCTAssertEqual(facts.sorted(), expected)
+            XCTAssertEqual(try status().pendingCount, 0)
             _ = try cap15ControlRequest(baseURL: baseURL, path: "/__recovery/\(name)/complete", method: "POST",
                 payload: ["facts": facts.sorted(), "memoryIDs": memoryIDs, "themeCount": page.themes.count,
                     "messageCount": ledger.count, "logicalDurationSeconds": duration], expectedStatusCode: 200)
@@ -3089,7 +3202,65 @@ final class OwnerTruthContractsTests: XCTestCase {
         var server = OwnerTruthLiveBackpressureMonitor()
         let pending = OwnerTruthLiveRecoveryProgress.Backlog(pendingUnits: 2, completedUnits: 1, oldestAgeSeconds: 130, budgetExhausted: false)
         XCTAssertFalse(server.observe(now: start, acknowledged: 0, oldestClientAge: nil, backlog: pending))
-        XCTAssertTrue(server.observe(now: start.addingTimeInterval(60), acknowledged: 10, oldestClientAge: nil, backlog: pending))
+        XCTAssertFalse(server.observe(now: start.addingTimeInterval(60), acknowledged: 10, oldestClientAge: nil, backlog: pending))
+        XCTAssertFalse(server.observe(now: start.addingTimeInterval(120), acknowledged: 10, oldestClientAge: nil, backlog: nil))
+        for t in [0,20,40,60,80,100,160] {
+            XCTAssertFalse(server.observe(now: start.addingTimeInterval(Double(t)), acknowledged: 11,
+                oldestClientAge: nil, backlog: pending, sampledAt: start))
+        }
+        for t in [200,220,240,260,280] {
+            let now = start.addingTimeInterval(Double(t))
+            XCTAssertEqual(server.observe(now: now, acknowledged: t, oldestClientAge: nil, backlog: pending,
+                sampledAt: now), t == 260)
+        }
+        var budget = OwnerTruthLiveBackpressureMonitor()
+        XCTAssertTrue(budget.observe(now: start, acknowledged: 0, oldestClientAge: nil,
+            backlog: .init(pendingUnits: 0, completedUnits: 0, oldestAgeSeconds: 0, budgetExhausted: true), sampledAt: start))
+    }
+
+    func testPhaseFourMissingNoChangeObservesNewSnapshotOnceAndStopsWriting() throws {
+        let session = OwnerTruthRecordID(rawValue: UUID())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            publicationUIProgress(state: "noChange", session: session))) as? [String: Any])
+        object["finalSequence"] = 5
+        object["missingRanges"] = [[5,5]]
+        var gap = try OwnerTruthLiveRecoveryProgress(backendJSONObject: object, expectedSessionID: session, expectedGeneration: 1)
+        gap.publication?.isPartial = false
+        XCTAssertTrue(gap.hasGaps)
+        XCTAssertFalse(gap.observationSettled)
+        object["version"] = 14
+        object["snapshotRevision"] = 2
+        object["missingRanges"] = []
+        object["receivedRanges"] = [[1,5]]
+        object["highestSeenSequence"] = 5; object["continuousSequence"] = 5
+        let awaiting = try OwnerTruthLiveRecoveryProgress(backendJSONObject: object, expectedSessionID: session, expectedGeneration: 1)
+        XCTAssertFalse(awaiting.observationSettled)
+        object["publication"] = ["snapshotRevision":2, "state":"noChange", "themeCount":0, "completeness":"complete"]
+        let complete = try OwnerTruthLiveRecoveryProgress(backendJSONObject: object, expectedSessionID: session, expectedGeneration: 1)
+        var calls = 0, writes = 0, scheduled: [DispatchWorkItem] = []
+        let observer = EchoPublicationObserver(initial: gap, request: { done in
+            calls += 1
+            done(.success(calls <= 24 ? gap : complete))
+        }, schedule: { _, run in let item = DispatchWorkItem(block: run); scheduled.append(item); return item })
+        observer.onAdvance = { _ in writes += 1 }
+        observer.start()
+        for _ in 1..<24 { scheduled.last?.perform() }
+        XCTAssertEqual(calls, 24)
+        XCTAssertEqual(writes, 0)
+        observer.refresh()
+        XCTAssertTrue(observer.latest?.publicationComplete == true)
+        XCTAssertEqual(writes, 1)
+        XCTAssertFalse(observer.receive(awaiting))
+        XCTAssertFalse(observer.receive(gap))
+        observer.start(); observer.start()
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(calls, 25)
+        let scope = try XCTUnwrap(OwnerTruthLiveReviewScope(complete))
+        var payload = scope.payload
+        payload["pendingCount"] = 2; payload["indexState"] = "syncing"
+        XCTAssertEqual(try OwnerTruthLiveReviewStatus(payload, scope: scope).pendingCount, 2)
+        payload["snapshotRevision"] = 1
+        XCTAssertThrowsError(try OwnerTruthLiveReviewStatus(payload, scope: scope))
     }
 
     @MainActor
@@ -3179,7 +3350,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         func progressObject() throws -> [String: Any] {
             let start = try XCTUnwrap(client.startCommand)
             var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
-                "generation": 1, "version": version, "state": final == nil ? "collecting" : "repairing",
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : (settled ? "frozen" : "repairing"),
                 "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
                 "endPositionKnown": final != nil, "receivedRanges": received ? [[1,1]] : [],
                 "missingRanges": final != nil && !received ? [[1,1]] : [], "rangeOffset": 0,
@@ -3466,7 +3637,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         var version = 1
         func progressObject() throws -> [String: Any] {
             let start = try XCTUnwrap(client.startCommand)
-            let state: String = final == nil ? "collecting" : (frozen ? "frozen" : "repairing")
+            let state: String = final == nil ? "collecting" : (frozen || settled ? "frozen" : "repairing")
             var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
                 "generation": 1, "version": version, "state": state,
                 "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
@@ -3570,7 +3741,20 @@ final class OwnerTruthContractsTests: XCTestCase {
     @MainActor
     private func verifyRecoveryGracefulClose(waitForDeadline: Bool, tenMinute: Bool = false,
                                              interrupted: AccountLease? = nil) throws {
-        let (runtime, lease) = try interrupted.map { (AccountLeaseRuntime.shared, $0) } ?? makeActiveRuntime()
+        let runtime = AccountLeaseRuntime.shared
+        let previous = UserManager.shared.currentUser
+        if interrupted == nil {
+            runtime.updateAuthorityEpoch("close-test")
+            runtime.publish(session: accountSession(subjectId: "close-owner", vaultId: "close-vault", generation: 1, generationID: UUID()))
+            UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: "close-owner", nickname: "Synthetic", phone: ""))
+        }
+        defer {
+            if interrupted == nil {
+                runtime.publish(session: nil)
+                UserManager.shared.setSyntheticCurrentUserForTesting(previous)
+            }
+        }
+        let lease = try XCTUnwrap(interrupted ?? runtime.capture(forSubjectId: "close-owner"))
         let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-controller-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -3583,7 +3767,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         func progressObject() throws -> [String: Any] {
             let start = try XCTUnwrap(client.startCommand)
             var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
-                "generation": 1, "version": version, "state": final == nil ? "collecting" : "repairing",
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : (received ? "frozen" : "repairing"),
                 "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
                 "endPositionKnown": final != nil, "receivedRanges": received ? [[1,1]] : [],
                 "missingRanges": final != nil && !received ? [[1,1]] : [], "rangeOffset": 0,
@@ -3629,6 +3813,14 @@ final class OwnerTruthContractsTests: XCTestCase {
         let controller = EchoViewController()
         controller.installLiveMemoryCaptureForTesting(accountLease: lease, coordinator: coordinator)
         controller.bindPublicationPageForTesting(lease: lease, productSessionID: "recovery-controller")
+        controller.setReviewStatusReadForTesting { owner, scope, retry, done in
+            XCTAssertEqual(owner, lease)
+            XCTAssertEqual(scope.sessionId, client.startCommand?.sessionID.rawValue)
+            XCTAssertFalse(retry)
+            var object = scope.payload
+            object["pendingCount"] = 1; object["indexState"] = "none"
+            done(Result { try OwnerTruthLiveReviewStatus(object, scope: scope) })
+        }
         let started = Date()
         if interrupted != nil {
             controller.beginLiveLimitForTesting(now: 0)
@@ -23174,7 +23366,16 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertFalse(displayed.contains("版本"))
         XCTAssertFalse(displayed.contains("基于 2 条"))
         XCTAssertTrue(displayed.contains("更新于 2026年8月25日"))
-        XCTAssertFalse(page.navigationItem.rightBarButtonItems?.contains { $0.title == "记忆记录" } ?? false)
+        XCTAssertTrue(page.navigationItem.rightBarButtonItems?.contains { $0.title == "记忆记录" } ?? false)
+        let navigation = ImmediateNavigationController(rootViewController: page)
+        let chaptersTable = try XCTUnwrap(findView(in: page.view, accessibilityIdentifier: "owner-truth-person-memory-profile") as? UITableView)
+        let row = page.tableView(chaptersTable, cellForRowAt: IndexPath(row: 1, section: 0))
+        let check = try XCTUnwrap(findView(in: row, accessibilityIdentifier: "owner-truth-chapter-evidence") as? UIButton)
+        check.sendActions(for: .touchUpInside)
+        let opened = try XCTUnwrap(navigation.topViewController as? OwnerTruthFormalMemoryDetailViewController)
+        opened.loadViewIfNeeded()
+        XCTAssertEqual(client.lastMemoryID, recordID(experienceID))
+        XCTAssertEqual(client.listRequestCount, 0)
         attachMemoryPresentation(page, name: "formal-life-story")
         XCTAssertEqual(OwnerTruthPersonMemoryProfile.algorithmVersion, "evidence-bound-person-model-v3")
         object["state"] = "stale"
@@ -23242,8 +23443,10 @@ final class OwnerTruthContractsTests: XCTestCase {
         ))
     }
 
+    @MainActor
     func testFormalMemoryDetailKeepsCurrentPlusThreeHistory() throws {
-        let vaultID = try XCTUnwrap(OwnerTruthVaultID("vault-formal"))
+        let (runtime, lease) = try makeActiveRuntime()
+        let vaultID = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
         let memoryID = "00000000-0000-0000-0000-000000000101"
         func version(_ number: Int, current: Bool) -> [String: Any] {
             [
@@ -23282,6 +23485,36 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(detail.versions.map(\.versionNumber), [4, 3, 2, 1])
         XCTAssertEqual(detail.memory.currentVersion.summary, "第4版记忆")
         XCTAssertTrue(detail.historyTruncated)
+        let client = LifecycleFormalMemoryReadClient(vaultID: lease.vaultId)
+        for (index, expected) in ["本章引用的是当前版本", "本章引用第 3 版", "已不可见"].enumerated() {
+            let versionID = index == 2 ? OwnerTruthRecordID(rawValue: UUID()) : detail.versions[index].id
+            let page = OwnerTruthFormalMemoryDetailViewController(accountLease: lease, memoryID: recordID(memoryID),
+                referencedVersionID: versionID, client: client, accountLeaseRuntime: runtime)
+            page.loadViewIfNeeded()
+            client.completeDetail(at: index, result: .success(detail))
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { self.allLabelText(in: page.view).contains(expected) })
+            XCTAssertEqual(allLabelText(in: page.view).contains("第4版记忆"), index != 2)
+            NotificationCenter.default.post(name: .djRecoveryAuthorityEpochDidChange, object: nil)
+            XCTAssertFalse(allLabelText(in: page.view).contains("第4版记忆"))
+        }
+    }
+
+    func testPhaseFourMultipleChapterReferencesAreTiedToParagraphAndVersion() throws {
+        let ids = [UUID(), UUID()].map(\.uuidString), versions = [UUID(), UUID()].map(\.uuidString)
+        var object: [String: Any] = ["chapterId": "chapter", "title": "经历", "format": "plainText",
+            "paragraphCount": 2, "paragraphs": ["甲", "乙"], "text": "甲\n\n乙", "facets": ["knowledge"],
+            "supportingMemoryCount": 2, "supportingMemoryIds": ids, "supportingMemoryVersionIds": versions]
+        XCTAssertTrue(try OwnerTruthPersonLifeStoryChapter(backendJSONObject: object).references.isEmpty)
+        var evidence: [[String: Any]] = [
+            ["paragraphIndex": 0, "supportingMemoryCount": 2, "supportingMemoryIds": ids, "supportingMemoryVersionIds": versions],
+            ["paragraphIndex": 1, "supportingMemoryCount": 1, "supportingMemoryIds": [ids[1]], "supportingMemoryVersionIds": [versions[1]]]]
+        object["paragraphEvidence"] = evidence
+        let refs = try OwnerTruthPersonLifeStoryChapter(backendJSONObject: object).references
+        XCTAssertEqual(refs.map { $0.paragraph }, [0, 0, 1])
+        XCTAssertEqual(refs.last?.version, recordID(versions[1]))
+        evidence[1]["supportingMemoryVersionIds"] = [versions[0]]
+        object["paragraphEvidence"] = evidence
+        XCTAssertThrowsError(try OwnerTruthPersonLifeStoryChapter(backendJSONObject: object))
     }
 
     func testFormalMemoryDetailAcceptsVersionOneFromJSONSerialization() throws {
@@ -26218,11 +26451,13 @@ final class OwnerTruthContractsTests: XCTestCase {
                     deadline: now.addingTimeInterval(contextOrdinal == 1 ? 0.05 : 1)
                 )
             },
-            pendingResultStore: OwnerTruthCandidateReviewTransientPendingResultStore()
+            pendingResultStore: OwnerTruthCandidateReviewTransientPendingResultStore(),
+            themesEnabled: true
         )
         var renderedState: OwnerTruthCandidateInboxViewState?
         controller.onViewStateRendered = { renderedState = $0 }
         controller.loadViewIfNeeded()
+        controller.viewWillAppear(false)
 
         XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { firstLoader != nil })
         XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) {
@@ -27945,7 +28180,7 @@ final class OwnerTruthContractsTests: XCTestCase {
 
         XCTAssertEqual(client.inboxRequestCount, 2)
         XCTAssertEqual(client.changeSetGroupLookupCommandIDs, [commandID])
-        XCTAssertEqual(statusLabel.text, "已加载 1 条候选记忆")
+        XCTAssertEqual(statusLabel.text?.components(separatedBy: "\n").first, "已加载 1 条候选记忆")
         XCTAssertTrue(verifyButton.isHidden)
         XCTAssertTrue(client.confirmedGroupCommands.isEmpty)
         XCTAssertTrue(client.reviewedCommands.isEmpty)
@@ -28011,7 +28246,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         verifyButton.sendActions(for: .touchUpInside)
 
         XCTAssertEqual(client.inboxRequestCount, 3)
-        XCTAssertEqual(statusLabel.text, "已加载 1 条候选记忆")
+        XCTAssertEqual(statusLabel.text?.components(separatedBy: "\n").first, "已加载 1 条候选记忆")
         XCTAssertTrue(verifyButton.isHidden)
         XCTAssertEqual(client.changeSetGroupLookupCommandIDs.count, 1)
         XCTAssertTrue(client.confirmedGroupCommands.isEmpty)
@@ -28086,7 +28321,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         )))
 
         XCTAssertEqual(client.inboxRequestCount, 2)
-        XCTAssertEqual(statusLabel.text, "已加载 1 条候选记忆")
+        XCTAssertEqual(statusLabel.text?.components(separatedBy: "\n").first, "已加载 1 条候选记忆")
         XCTAssertTrue(verifyButton.isHidden)
     }
 
@@ -28907,6 +29142,9 @@ final class OwnerTruthContractsTests: XCTestCase {
             proposal: proposal
         ))
         let client = CandidateReviewClientSpy()
+        client.liveThemeReadResults = [.success(try OwnerTruthLiveThemePage(object: [
+            "schemaVersion": "owner-truth-live-theme-inbox-v1", "vaultId": lease.vaultId, "themes": []
+        ], lease: lease))]
         client.changeSetGroupLookupResults = [
             .success(try relatedGroupLookupNotObserved(proposal: proposal)),
             .success(try relatedGroupLookupFound(proposal: proposal)),
@@ -28925,7 +29163,8 @@ final class OwnerTruthContractsTests: XCTestCase {
             client: client,
             accountLeaseRuntime: runtime,
             qaGateEnabled: { true },
-            pendingResultStore: store
+            pendingResultStore: store,
+            themesEnabled: true
         )
         let navigationController = ImmediateNavigationController(rootViewController: controller)
         let windowScene = try XCTUnwrap(
@@ -28954,6 +29193,7 @@ final class OwnerTruthContractsTests: XCTestCase {
 
         XCTAssertEqual(client.changeSetGroupLookupCommandIDs, [commandID, commandID])
         XCTAssertEqual(client.confirmedGroupCommands.count, 0)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { client.drainedLiveThemeReadIDs.contains(1) })
         XCTAssertEqual(statusLabel.text, "已加载 2 条候选记忆")
         XCTAssertTrue(verifyButton.isHidden)
         XCTAssertTrue(try store.groupRecords(
@@ -45398,7 +45638,7 @@ final class OwnerTruthContractsTests: XCTestCase {
             readUIDiagnosticSink: { uiEvents.append($0) }
         )
         profile.loadViewIfNeeded()
-        XCTAssertFalse(profile.navigationItem.rightBarButtonItems?.contains { $0.accessibilityIdentifier == "owner-truth-person-memory-details" } ?? false)
+        XCTAssertTrue(profile.navigationItem.rightBarButtonItems?.contains { $0.accessibilityIdentifier == "owner-truth-person-memory-details" } ?? false)
         let profileStatus = try XCTUnwrap(findView(
             in: profile.view,
             accessibilityIdentifier: "owner-truth-person-memory-profile-status"
@@ -47510,6 +47750,7 @@ private final class LifecycleFormalMemoryReadClient:
     OwnerTruthFormalMemoryClient,
     OwnerTruthPersonMemoryProfileClient
 {
+    private(set) var lastMemoryID: OwnerTruthRecordID?
     private(set) var listRequestCount = 0
     private(set) var listCancellationCount = 0
     private(set) var detailRequestCount = 0
@@ -47565,6 +47806,7 @@ private final class LifecycleFormalMemoryReadClient:
         completion: @escaping (OwnerTruthReadOutcome<OwnerTruthFormalMemoryDetail>) -> Void
     ) -> OwnerTruthReadHandle {
         detailRequestCount += 1
+        lastMemoryID = memoryID
         detailCompletions.append(completion)
         return OwnerTruthReadHandle { [weak self] in self?.detailCancellationCount += 1 }
     }
@@ -48114,7 +48356,10 @@ private final class CandidateReviewClientSpy: OwnerTruthLiveThemeClient {
     private var deferredLiveThemeReads: [(Result<OwnerTruthLiveThemePage, Error>) -> Void] = []
     private(set) var liveThemeReadCount = 0
     private(set) var drainedLiveThemeReadIDs: Set<Int> = []
-    func fetchOwnerTruthLiveThemes(lease: AccountLease, after: String?, completion: @escaping (Result<OwnerTruthLiveThemePage, Error>) -> Void) {
+    private(set) var lastThemeScope: OwnerTruthLiveReviewScope?
+    func fetchOwnerTruthLiveThemes(lease: AccountLease, after: String?, scope: OwnerTruthLiveReviewScope? = nil,
+        completion: @escaping (Result<OwnerTruthLiveThemePage, Error>) -> Void) {
+        lastThemeScope = scope
         liveThemeReadCount += 1
         let requestID = liveThemeReadCount
         let deliver: (Result<OwnerTruthLiveThemePage, Error>) -> Void = { [weak self] result in
@@ -50692,6 +50937,87 @@ extension OwnerTruthContractsTests {
     private func stage3Button(_ view: UIView, title: String) -> UIButton? {
         if let button = view as? UIButton, button.currentTitle == title { return button }
         return view.subviews.lazy.compactMap { self.stage3Button($0, title: title) }.first
+    }
+
+    @MainActor
+    func testPhaseFourIndependentInboxFailureAndScopedRetry() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let empty = try OwnerTruthCandidateInbox(backendJSONObject: [
+            "schemaVersion": OwnerTruthCandidateInbox.schemaVersion, "vaultId": lease.vaultId,
+            "memoryRevision": 2, "candidates": []], expectedVaultID: XCTUnwrap(OwnerTruthVaultID(lease.vaultId)))
+        let page = try OwnerTruthLiveThemePage(object: ["schemaVersion": "owner-truth-live-theme-inbox-v1",
+            "vaultId": lease.vaultId, "themes": []], lease: lease)
+        for failedTheme in [false, true] {
+            let client = CandidateReviewClientSpy()
+            client.deferInbox = failedTheme
+            client.inboxResult = .failure(URLError(.timedOut))
+            client.liveThemeReadResults = failedTheme ? [.failure(URLError(.timedOut)), .success(page)] : [.success(page)]
+            let list = OwnerTruthCandidateInboxViewController(accountLease: lease, client: client,
+                accountLeaseRuntime: runtime, qaGateEnabled: { true }, themesEnabled: true)
+            list.loadViewIfNeeded(); list.viewWillAppear(false)
+            let status = try XCTUnwrap(findView(in: list.view, accessibilityIdentifier: "owner-truth-candidate-inbox-status") as? UILabel)
+            let table = try XCTUnwrap(findView(in: list.view, accessibilityIdentifier: "owner-truth-candidate-inbox-list") as? UITableView)
+            let placeholder = try XCTUnwrap(table.backgroundView)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { client.drainedLiveThemeReadIDs.contains(1) })
+            if failedTheme { client.deferInbox = false; client.completeDeferredInbox(.success(empty)) }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) {
+                status.text?.contains(failedTheme ? "主题暂未" : "失败") == true
+            }, status.text ?? "")
+            XCTAssertTrue(placeholder.isHidden)
+            client.inboxResult = .success(empty)
+            let button = try XCTUnwrap(list.navigationItem.rightBarButtonItems?.first)
+            UIApplication.shared.sendAction(try XCTUnwrap(button.action), to: button.target, from: button, for: nil)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { !placeholder.isHidden })
+            XCTAssertEqual(client.inboxRequestCount, failedTheme ? 1 : 2)
+            XCTAssertEqual(client.liveThemeReadCount, failedTheme ? 2 : 1)
+        }
+        let scope = try XCTUnwrap(OwnerTruthLiveReviewScope(publicationUIProgress()))
+        let client = CandidateReviewClientSpy()
+        client.liveThemeReadResults = [.success(page)]
+        let list = OwnerTruthCandidateInboxViewController(accountLease: lease, client: client,
+            accountLeaseRuntime: runtime, qaGateEnabled: { true }, liveScope: scope)
+        list.loadViewIfNeeded(); list.viewWillAppear(false)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { client.drainedLiveThemeReadIDs.contains(1) })
+        XCTAssertEqual(client.lastThemeScope, scope)
+        XCTAssertEqual(client.inboxRequestCount, 0)
+        XCTAssertTrue(list.navigationItem.rightBarButtonItems?.contains { $0.title == "查看全部" } == true)
+    }
+
+    @MainActor
+    func testPhaseFourReviewStatusRechecksDecisionsAndRetriesOnlyFailedIndex() throws {
+        let runtime = AccountLeaseRuntime.shared, previous = UserManager.shared.currentUser
+        runtime.updateAuthorityEpoch("review-test")
+        runtime.publish(session: accountSession(subjectId: "review-test", vaultId: "review-vault", generation: 1, generationID: UUID()))
+        UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: "review-test", nickname: "Synthetic", phone: ""))
+        defer { UserManager.shared.setSyntheticCurrentUserForTesting(previous); runtime.publish(session: nil) }
+        let lease = try XCTUnwrap(runtime.capture(forSubjectId: "review-test"))
+        let page = EchoViewController()
+        page.bindPublicationPageForTesting(lease: lease, productSessionID: "review-page")
+        var progress = try publicationUIProgress()
+        progress.sessionBinding = .init(threadId: UUID(), sessionVersion: 1, threadVersion: 1,
+            authorityEpoch: 1, state: "active", boundary: "open", productSessionId: "review-page")
+        var responses = [(2, "none"), (-1, "none"), (0, "failed"), (0, "syncing"), (0, "ready")]
+        var retries: [Bool] = []
+        page.setReviewStatusReadForTesting { current, scope, retry, done in
+            XCTAssertEqual(lease, current)
+            XCTAssertEqual(scope.sessionId, progress.sessionId)
+            retries.append(retry)
+            guard !responses.isEmpty else { return XCTFail("unexpected query") }
+            let (count, state) = responses.removeFirst()
+            var object = scope.payload
+            object["pendingCount"] = count; object["indexState"] = state
+            done(Result { try OwnerTruthLiveReviewStatus(object, scope: scope) })
+        }
+        page.observePublicationForTesting(progress, productSessionID: "review-page", lease: lease)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { page.organizedMemoriesButtonVisibleForTesting })
+        for expected in ["待确认状态待核实", "同步待重试", "正在同步", "回响已可查询"] {
+            page.refreshReviewForTesting()
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) {
+                page.liveMemoryCapturePresentationForTesting().statusText?.contains(expected) == true
+            }, expected)
+            XCTAssertFalse(page.organizedMemoriesButtonVisibleForTesting)
+        }
+        XCTAssertEqual(retries, [false, false, false, true, false])
     }
 
     @MainActor
@@ -53638,6 +53964,16 @@ extension OwnerTruthContractsTests {
 
     @MainActor
     func testRecoveryRestoreSettledClosingSnapshotDoesNotScheduleOrHeartbeat() throws {
+        try checkSettledRestore(missingEnd: false)
+    }
+
+    @MainActor
+    func testPhaseFourRestoredUnknownEndOnlyRepairsDurableBoundary() throws {
+        try checkSettledRestore(missingEnd: true)
+    }
+
+    @MainActor
+    private func checkSettledRestore(missingEnd: Bool) throws {
         let (runtime, lease) = try makeActiveRuntime()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("recovery-settled-restore-\(UUID().uuidString)")
@@ -53663,7 +53999,7 @@ extension OwnerTruthContractsTests {
         _ = try store.acknowledge(messageID: delivery.messageID, for: lease, productSessionID: sessionID)
         _ = try store.requestClose(acceptedHandoffs: [], for: lease, productSessionID: sessionID)
         _ = try store.markClosing(lastClientSequenceNumber: 1, for: lease, productSessionID: sessionID)
-        let progressObject: [String: Any] = [
+        var progressObject: [String: Any] = [
             "protocol": "live-recovery-v1",
             "sessionId": interviewSessionID.rawValue.uuidString,
             "generation": 1,
@@ -53693,6 +54029,13 @@ extension OwnerTruthContractsTests {
                 "themeCount": 0,
             ],
         ]
+        let closedProgress = try OwnerTruthLiveRecoveryProgress(backendJSONObject: progressObject,
+            expectedSessionID: interviewSessionID, expectedGeneration: 1)
+        if missingEnd {
+            progressObject.removeValue(forKey: "finalSequence")
+            progressObject["endPositionKnown"] = false
+            progressObject["version"] = 1
+        }
         let progress = try OwnerTruthLiveRecoveryProgress(
             backendJSONObject: progressObject,
             expectedSessionID: interviewSessionID,
@@ -53701,6 +54044,8 @@ extension OwnerTruthContractsTests {
         try store.saveRecoveryProgress(progress, for: lease, productSessionID: sessionID)
 
         let client = InterviewNaturalInputClientSpy()
+        client.recoveryAuthorizationHandler = { progress }
+        client.recoveryControlHandler = { _, _ in closedProgress }
         client.freshNaturalInputDecision = Self.liveNaturalInputDecision(for: lease)
         client.scopedCurrentSessionHandler = { vaultID, _ in
             Result { try self.emptyInterviewNaturalInputCurrentSession(vaultID: vaultID) }
@@ -53726,6 +54071,15 @@ extension OwnerTruthContractsTests {
             candidateReviewPolicyAvailable: { true }
         )
         XCTAssertNotNil(rebuilt)
+        if missingEnd {
+            let pulse = try XCTUnwrap(scheduled.first(where: { $0.delay == 0 && !$0.item.isCancelled }))
+            pulse.item.perform()
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { rebuilt.publicationProgress?.publicationComplete == true })
+            XCTAssertEqual(client.recoveryControls.map { $0.0 }, ["close"])
+            XCTAssertEqual(client.recoveryControls.first?.1, 1)
+            XCTAssertTrue(client.endCommands.isEmpty)
+            return
+        }
         XCTAssertTrue(scheduled.isEmpty, "Settled closing snapshot must not schedule a recovery pulse during restore")
         XCTAssertTrue(client.recoveryControls.isEmpty)
         let drained = expectation(description: "drain restore async work")
@@ -53791,7 +54145,7 @@ extension OwnerTruthContractsTests {
         func progressObject() throws -> [String: Any] {
             let start = try XCTUnwrap(client.startCommand)
             var value: [String: Any] = ["protocol": "live-recovery-v1", "sessionId": start.sessionID.rawValue.uuidString,
-                "generation": 1, "version": version, "state": final == nil ? "collecting" : "repairing",
+                "generation": 1, "version": version, "state": final == nil ? "collecting" : (settled ? "frozen" : "repairing"),
                 "continuousSequence": received ? 1 : 0, "highestSeenSequence": received ? 1 : 0,
                 "endPositionKnown": final != nil, "receivedRanges": received ? [[1,1]] : [],
                 "missingRanges": final != nil && !received ? [[1,1]] : [], "rangeOffset": 0,

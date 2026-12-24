@@ -224,10 +224,10 @@ struct EchoOrganizationPresentation: Equatable {
     let phase: Phase
     let text: String
     static func capture(_ state: EchoLiveMemoryCaptureState, partial: Bool = false) -> Self? {
+        if partial { return Self(phase: .incomplete, text: "部分整理完成，仍有内容待补齐") }
         switch state {
         case .live: return nil
-        case .pendingReview: return Self(phase: .completed, text: partial
-            ? "整理完成，已存入待确认记忆\n少量内容暂未整理完成" : "整理完成，已存入待确认记忆")
+        case .pendingReview: return Self(phase: .completed, text: "整理完成，已存入待确认记忆")
         case .empty: return Self(phase: .completed, text: "整理完成，本次没有新增记忆")
         case .terminalFailure(code: "sourceUnavailable"):
             return Self(phase: .incomplete, text: "原记录已不可用，本次未整理")
@@ -245,6 +245,7 @@ final class EchoPublicationObserver {
     private let request: Request
     private let schedule: (TimeInterval, @escaping () -> Void) -> DispatchWorkItem
     var onProgress: ((OwnerTruthLiveRecoveryProgress) -> Void)?
+    var onAdvance: ((OwnerTruthLiveRecoveryProgress) -> Void)?
     var onUnavailable: (() -> Void)?
     private var timer: DispatchWorkItem?
     private var deadline: DispatchWorkItem?
@@ -264,39 +265,34 @@ final class EchoPublicationObserver {
     func start() {
         // The first delivery may have been hidden by an open conversation gate.
         // Re-present settled data without issuing another HTTP request.
-        if let latest, Self.settled(latest) { active = true; onProgress?(latest); return }
+        if let latest, latest.observationSettled { active = true; onProgress?(latest); return }
         guard !active else { return }; active = true
+        if let latest, latest.publication != nil || latest.hasGaps { onProgress?(latest) }
+        // Foregrounding an exhausted observation allows one fresh read, not a new round.
+        count = min(count, 23)
         read()
+    }
+    func refresh() {
+        guard active, !inFlight else { return }
+        timer?.cancel(); count = 0
+        read(manual: true)
     }
     func suspend() {
         active = false; generation = UUID()
         timer?.cancel(); deadline?.cancel(); timer = nil; deadline = nil
     }
-    private static func settled(_ value: OwnerTruthLiveRecoveryProgress) -> Bool {
-        guard let publication = value.publication else { return false }
-        return ["published", "noChange", "failed"].contains(publication.state)
-    }
     /// Accept only progress for this observer's original session and generation.
     /// Disk discovery, capture callbacks and HTTP share one monotonic cache.
     @discardableResult
     func receive(_ value: OwnerTruthLiveRecoveryProgress) -> Bool {
-        if let old = latest {
-            guard value.sessionId == old.sessionId, value.generation == old.generation,
-                  value.version >= old.version, value.snapshotRevision >= old.snapshotRevision else { return false }
-            if ["published", "noChange"].contains(old.publication?.state ?? ""),
-               value.snapshotRevision == old.snapshotRevision {
-                if active { onProgress?(old) }
-                return false
-            }
-        }
+        if let old = latest, !value.canFollow(old) || value.sameObservation(as: old) { return false }
         latest = value
-        if Self.settled(value) { timer?.cancel(); timer = nil; deadline?.cancel() }
+        if value.observationSettled { timer?.cancel(); timer = nil; deadline?.cancel() }
         if active { onProgress?(value) }
         return true
     }
-    private func read() {
-        guard active, !inFlight else { return }
-        if let latest, Self.settled(latest) { return }
+    private func read(manual: Bool = false) {
+        guard active, !inFlight, count < 24, manual || latest?.observationSettled != true else { return }
         inFlight = true; let token = UUID(); generation = token
         deadline = schedule(15) { [weak self] in
             guard let self, self.generation == token, self.inFlight else { return }
@@ -310,10 +306,11 @@ final class EchoPublicationObserver {
             guard self.active else { return }
             guard self.generation == token else { self.read(); return }
             if case .success(let value) = result {
-                self.receive(value)
-                if let latest = self.latest, Self.settled(latest) { return }
+                if self.receive(value) { self.onAdvance?(value) }
+                else if let latest = self.latest, value.sameObservation(as: latest) { self.onProgress?(latest) }
+                if self.latest?.observationSettled == true { return }
             } else {
-                if let latest = self.latest, Self.settled(latest) { return }
+                if self.latest?.observationSettled == true { return }
                 self.onUnavailable?()
             }
             self.next()
@@ -321,8 +318,8 @@ final class EchoPublicationObserver {
     }
     private func next() {
         guard active else { return }; count += 1
-        // A bounded fast round, then low-frequency observation while visible.
-        let delay: TimeInterval = count < 12 ? 15 : (count < 24 ? 60 : 120)
+        guard count < 24 else { return }
+        let delay: TimeInterval = count < 12 ? 15 : 60
         timer?.cancel(); timer = schedule(delay) { [weak self] in self?.read() }
     }
 }

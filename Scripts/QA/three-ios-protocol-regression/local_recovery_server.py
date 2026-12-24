@@ -25,6 +25,10 @@ DSN=make_conninfo(ADMIN_DSN,dbname=DB)
 with psycopg.connect(ADMIN_DSN,autocommit=True) as c:
     c.execute(psycopg.sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(psycopg.sql.Identifier(DB)))
 PostgresMigrator(dsn=DSN,migrations_dir=default_migrations_dir(),build_id='local-recovery-four').apply()
+# Mirror the occupied seat required by the current login contract in the disposable DB.
+with psycopg.connect(DSN) as c:
+    c.execute("INSERT INTO registration_records(kind,id,payload) VALUES ('seats',%s,%s)",
+              (main.stable_user_id('13900000430'), json.dumps({"status":"occupied","source":"local-live-smoke"})))
 store=PostgresStore(dsn=DSN,pool_min_size=1,pool_max_size=8);store.open_pool(wait=True)
 main.store=store;main.settings=replace(main.settings,owner_truth_live_recovery_enabled=True,owner_truth_live_long_memory_pipeline_enabled=True)
 main.BACKEND_API_TOKEN='';main.AUTH_LEGACY_PHONE_LOGIN_ENABLED=True;main.AUTH_ROUTE_MODE='enforce';main.AUTH_OWNERSHIP_MODE='enforce';main.OWNER_TRUTH_CANDIDATE_REVIEW_QA_ENABLED=False
@@ -213,12 +217,15 @@ while not server.started and time.monotonic()<limit:time.sleep(.02)
 if not server.started:
     worker.terminate();worker.wait(timeout=10);raise RuntimeError('local API startup failed')
 client=httpx.Client(base_url=f'http://127.0.0.1:{port}',timeout=20)
-res=client.post('/auth/login',json={'phone':'13900000430','nickname':'Local recovery four','password':'local-fixture-only'});assert res.status_code==200
+res=client.post('/auth/login',json={'phone':'13900000430','nickname':'Local recovery four','password':'local-fixture-only'})
+if res.status_code!=200:
+    worker.terminate();worker.wait(timeout=10);raise RuntimeError(f'local login failed: {res.status_code}')
 login=res.json();owner=login['user']['id'];vault='recovery-four-scene'
 main.RELEASE_POLICY_CLOSED_PILOT_OWNER_IDS=frozenset({owner})
 main.RELEASE_POLICY_SERVICE.closed_pilot_enabled_features=frozenset({'echoTextInput','ownerTruthCandidateReview'})
 with psycopg.connect(DSN) as c:c.execute('INSERT INTO owner_truth.vaults(vault_id,owner_subject_id) VALUES(%s,%s)',(vault,owner))
-config=Path('/private/tmp/dj-three-tests-recovery-config.json');config.write_text(json.dumps(dict(baseURL=str(client.base_url),userID=owner,vaultID=vault,authorityEpoch='local-recovery-policy',auth=login['auth'],
+epoch=client.get('/config/runtime').raise_for_status().json()['recovery']['authorityEpoch']
+config=Path('/private/tmp/dj-three-tests-recovery-config.json');config.write_text(json.dumps(dict(baseURL=str(client.base_url),userID=owner,vaultID=vault,authorityEpoch=epoch,auth=login['auth'],
     validationMode=os.environ.get('LAB_VALIDATION_MODE',''),scenes=[dict(name=n,**{k:SCENES[n][k] for k in ['texts','expectedFacts','expectedThemes','logicalDurationSeconds']}) for n in order]),ensure_ascii=False));config.chmod(0o600)
 (OUT/'four-scene-runtime.json').write_text(json.dumps({'database':DB,'port':port,'workerPID':worker.pid,'serverPID':os.getpid(),'provider':'controlled-local-HTTP'}))
 print('READY isolated recovery short6 then logical10',flush=True)

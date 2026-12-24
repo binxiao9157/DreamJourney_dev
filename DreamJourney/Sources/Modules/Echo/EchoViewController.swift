@@ -1906,8 +1906,9 @@ final class EchoLiveMemoryCaptureCoordinator {
     private var recoveryStatusFastPollCount = 0
     private var recoveryStatusFrozenFastPollCount = 0
     private var recoveryBackpressureMonitor = OwnerTruthLiveBackpressureMonitor()
+    private var recoveryPressureSample: Date?
     var publicationProgress: OwnerTruthLiveRecoveryProgress? { recoveryProgress }
-    var isPartialRecoveryPublication: Bool { recoveryProgress?.publication?.isPartial == true }
+    var isPartialRecoveryPublication: Bool { recoveryProgress?.hasGaps == true }
     var onRecoveryBackpressureStop: (() -> Void)?
     private var naturalInputUseCase: OwnerTruthInterviewNaturalInputUseCase?
     private var lastBoundNaturalInputReceipt: OwnerTruthInterviewNaturalInputReceipt?
@@ -2078,6 +2079,7 @@ final class EchoLiveMemoryCaptureCoordinator {
         if recoveryAccepted && (recoveryOperationID != nil || !queuedTurns.isEmpty || inFlightTurn != nil) {
             return false
         }
+        if recoveryAccepted && recoveryPublicationSettled && canDetachAfterLocalClose { return true }
         switch state {
         case .pendingReview, .empty, .terminalFailure, .quarantined:
             return pendingPersistenceCount == 0
@@ -2776,6 +2778,7 @@ final class EchoLiveMemoryCaptureCoordinator {
             isFinishing = snapshot.isClosing
             isCaptureOpen = !snapshot.isClosing
             closeRequestPersisted = snapshot.closeRequestedLastClientSequenceNumber != nil
+            closeWatermarkPersisted = closeRequestPersisted
             restoredLocalClose = snapshot.isClosing && closeRequestPersisted
             closeIntentPersisted = snapshot.isClosing
             isRestoringLegacyClosingOutbox = snapshot.isClosing && !recoveryAccepted
@@ -3543,9 +3546,21 @@ final class EchoLiveMemoryCaptureCoordinator {
         }
     }
 
+    // A frozen scene may still be missing its end marker. Supply only the
+    // persisted original boundary, never a heartbeat or a new interview.
+    private var needsRecoveryEndPosition: Bool {
+        guard isFinishing, closeWatermarkPersisted, let progress = recoveryProgress,
+              progress.state == .repairing || progress.state == .frozen,
+              progress.currentPublication?.state != "failed", !progress.endPositionKnown,
+              lastClientSequenceNumber > 0, lastClientSequenceNumber >= progress.highestSeenSequence,
+              let binding = progress.sessionBinding, let start = preparedStartCommand else { return false }
+        return progress.sessionId == start.sessionID.rawValue && binding.threadId == start.threadID.rawValue
+            && binding.productSessionId == productSessionID
+    }
+
     private var recoveryPublicationSettled: Bool {
-        guard isFinishing, queuedTurns.isEmpty, inFlightTurn == nil,
-              let publication = recoveryProgress?.publication else { return false }
+        guard isFinishing, queuedTurns.isEmpty, inFlightTurn == nil, !needsRecoveryEndPosition,
+              let publication = recoveryProgress?.currentPublication else { return false }
         return ["published", "noChange", "failed"].contains(publication.state)
     }
 
@@ -3584,11 +3599,11 @@ final class EchoLiveMemoryCaptureCoordinator {
             }
         }
         let operation = UUID(); recoveryOperationID = operation
+        recoveryPressureSample = nil
         recoveryTimeout = deliveryObservationSchedule(15) { [weak self] in
             guard let self, self.recoveryOperationID == operation else { return }
-            self.recoveryOperationID = nil
-            self.recoveryTimeout = nil
-            self.scheduleRecoveryPulse(after: self.isFinishing ? 5 : 20)
+            self.recoveryPressureSample = nil
+            self.finishRecoveryOperation(operation, delay: self.isFinishing ? 5 : 20)
         }
         client.prepareOwnerTruthInterviewNaturalInputAuthentication(accountLease: accountLease,
             now: liveAuthorityNow, minimumValidity: 30) { [weak self] ready in
@@ -3653,9 +3668,11 @@ final class EchoLiveMemoryCaptureCoordinator {
         authority: OwnerTruthInterviewNaturalInputRequestAuthority, vaultID: OwnerTruthVaultID,
         sessionID: OwnerTruthRecordID, operation: UUID) {
         let final = closeRequestPersisted ? lastClientSequenceNumber : nil
-        let needsClose = !recoveryInputClosed && (closeIntentPersisted || recoveryGracefulStopPersisted) && (recoveryProgress?.state == .collecting
+        let closeOpenInput = !recoveryInputClosed && (closeIntentPersisted || recoveryGracefulStopPersisted)
+            && (recoveryProgress?.state == .collecting
             || recoveryProgress?.state == .disconnected
             || (final != nil && recoveryProgress?.finalSequence == nil))
+        let needsClose = needsRecoveryEndPosition || closeOpenInput
         let action = needsClose ? "close" : (isFinishing || recoveryInputClosed ? "status" : "heartbeat")
         client.controlOwnerTruthLiveRecovery(authority: authority, vaultID: vaultID,
             sessionID: sessionID, generation: 1, action: action, finalSequence: needsClose ? final : nil,
@@ -3686,7 +3703,15 @@ final class EchoLiveMemoryCaptureCoordinator {
                             guard case .success = persisted else {
                                 self.state = .statusUnknown; self.finishRecoveryOperation(operation, delay: 5); return
                             }
+                            guard self.recoveryProgress.map({ progress.canFollow($0) }) ?? true else {
+                                self.finishRecoveryOperation(operation, delay: 5); return
+                            }
                             self.recoveryProgress = progress
+                            if let time = progress.observationBudget?.serverTime {
+                                let format = ISO8601DateFormatter()
+                                format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                                self.recoveryPressureSample = format.date(from: time) ?? ISO8601DateFormatter().date(from: time)
+                            }
                             if self.recoveryInputClosed && !self.isFinishing {
                                 self.finish()
                                 self.onCaptureOwnershipReleaseEligibilityChange?()
@@ -3694,10 +3719,10 @@ final class EchoLiveMemoryCaptureCoordinator {
                             if self.inFlightTurn == nil, !self.isAcknowledgingInFlightTurn {
                                 _ = self.naturalInputUseCase?.bindRecoverySession(progress)
                             }
-                            if self.isFinishing, let publication = progress.publication {
+                            if self.isFinishing, let publication = progress.currentPublication {
                                 switch publication.state {
-                                case "published": self.state = .pendingReview
-                                case "noChange": self.state = .empty
+                                case "published" where progress.publicationComplete: self.state = .pendingReview
+                                case "noChange" where progress.publicationComplete: self.state = .empty
                                 case "failed": self.state = .terminalFailure(code: publication.failureCode ?? "recoverySnapshotFailed")
                                 default: self.state = .organizing
                                 }
@@ -3729,7 +3754,7 @@ final class EchoLiveMemoryCaptureCoordinator {
               progress.state == .repairing || progress.state == .frozen,
               progress.missingRanges.isEmpty,
               progress.rangeOffset == 0,
-              progress.publication?.isPartial != true,
+              !progress.hasGaps, progress.pendingSnapshot != true,
               progress.backlog?.budgetExhausted != true,
               !progress.rangePageTruncated,
               progress.nextRangeOffset == nil,
@@ -3792,7 +3817,7 @@ final class EchoLiveMemoryCaptureCoordinator {
               progress.finalSequence == nil,
               progress.missingRanges.isEmpty,
               progress.rangeOffset == 0,
-              progress.publication?.isPartial != true,
+              !progress.hasGaps, progress.pendingSnapshot != true,
               progress.backlog?.budgetExhausted != true,
               !progress.rangePageTruncated,
               progress.nextRangeOffset == nil,
@@ -3919,7 +3944,8 @@ final class EchoLiveMemoryCaptureCoordinator {
             let age = queuedTurns.first.map { liveAuthorityNow().timeIntervalSince($0.delivery.capturedAt) }
             if recoveryBackpressureMonitor.observe(now: liveAuthorityNow(),
                 acknowledged: recoveryProgress?.continuousSequence ?? 0,
-                oldestClientAge: age, backlog: recoveryProgress?.backlog) {
+                oldestClientAge: age, backlog: recoveryPressureSample == nil ? nil : recoveryProgress?.backlog,
+                sampledAt: recoveryPressureSample) {
                 recoveryDidRequestBackpressureStop = true; onRecoveryBackpressureStop?()
             }
         }
@@ -6426,6 +6452,12 @@ struct EchoLiveMemoryRecoveryResult {
 /// Cold-start discovery is side-effect free with respect to interview writes.
 /// It merges durable coordinates before constructing a read-only coordinator.
 final class EchoLiveMemoryRecoveryService {
+    struct Discovery {
+        let lease: AccountLease
+        let outbox: OwnerTruthInterviewLiveTurnOutboxStore.ScanResult
+        let followUp: EchoLiveMemoryFollowUpScanOutcome
+        let checkpoints: [EchoLiveMemoryCompletionCheckpoint]
+    }
     private let registry: EchoLiveMemoryRecoveryRegistry
 
     init(registry: EchoLiveMemoryRecoveryRegistry = .shared) {
@@ -6435,6 +6467,7 @@ final class EchoLiveMemoryRecoveryService {
     func resumePendingWorkflows(
         accountLease: AccountLease,
         excluding trackedProductSessionIDs: Set<String>,
+        discovery: Discovery? = nil,
         client: OwnerTruthInterviewCandidateProposalStatusClient = DreamJourneyBackendClient.shared,
         accountLeaseRuntime: AccountLeaseRuntimePort = AccountLeaseRuntime.shared,
         liveTurnOutboxStore: OwnerTruthInterviewLiveTurnOutboxStore = .shared,
@@ -6470,11 +6503,13 @@ final class EchoLiveMemoryRecoveryService {
             )
         }
 
-        let checkpoints = completionCheckpointStore.records(for: accountLease)
-        let followUpScan = followUpStore.scan(for: accountLease)
+        let cached = discovery?.lease == accountLease ? discovery : nil
+        let checkpoints = cached?.checkpoints ?? completionCheckpointStore.records(for: accountLease)
+        let followUpScan = cached?.followUp ?? followUpStore.scan(for: accountLease)
         let followUps = followUpScan.records
-        let outboxScan = liveTurnOutboxStore.scan(for: accountLease)
+        let outboxScan = cached?.outbox ?? liveTurnOutboxStore.scan(for: accountLease)
         let outboxes = outboxScan.snapshots
+        let outboxesByID = Dictionary(outboxes.map { ($0.productSessionID, $0) }, uniquingKeysWith: { a, _ in a })
         let checkpointIDs = Set(checkpoints.map(\.productSessionID))
         let followUpIDs = Set(followUps.map(\.productSessionID))
         var sceneCreatedAt: [String: Date] = [:]
@@ -6518,9 +6553,8 @@ final class EchoLiveMemoryRecoveryService {
             let workflowCheckpoints = checkpointsByID[productSessionID] ?? []
             let workflowFollowUps = followUpsByID[productSessionID] ?? []
             let checkpoint = workflowCheckpoints.sorted { $0.updatedAt > $1.updatedAt }.first
-            sceneCreatedAt[productSessionID] = outboxes.first(where: {
-                $0.productSessionID == productSessionID
-            })?.createdAt ?? checkpoint?.createdAt ?? workflowFollowUps.map(\.createdAt).min()
+            sceneCreatedAt[productSessionID] = outboxesByID[productSessionID]?.createdAt
+                ?? checkpoint?.createdAt ?? workflowFollowUps.map(\.createdAt).min()
             let checkpointBatchID: OwnerTruthRecordID? = {
                 guard let checkpoint else { return nil }
                 switch checkpoint.phase {
@@ -6558,7 +6592,7 @@ final class EchoLiveMemoryRecoveryService {
             var sources: Set<EchoLiveMemoryRecoveryPlanSource> = []
             if checkpoint != nil { sources.insert(.completionCheckpoint) }
             if !workflowFollowUps.isEmpty { sources.insert(.followUp) }
-            if outboxes.contains(where: { $0.productSessionID == productSessionID }) {
+            if outboxesByID[productSessionID] != nil {
                 sources.insert(.liveTurnOutbox)
             }
             let revisionMaterial = [
@@ -6962,6 +6996,13 @@ final class EchoViewController: UIViewController {
     private let composer = EchoComposerView()
     private let expandReplyButton = UIButton(type: .system)
     private let showMemoriesButton = UIButton(type: .system)
+    private let publicationRefreshButton = UIButton(type: .system)
+    private var reviewScope: OwnerTruthLiveReviewScope?
+    private var reviewStatus: OwnerTruthLiveReviewStatus?
+    private var reviewRequestID: UUID?
+    private var reviewReadFailed = false
+    private var observedProgress: OwnerTruthLiveRecoveryProgress?
+    private var reviewStatusRead = DreamJourneyBackendClient.shared.liveReviewStatus
     private let finishTextButton = UIButton(type: .system)
     private var micCenterConstraint: NSLayoutConstraint?
     private var micTrailingConstraint: NSLayoutConstraint?
@@ -6971,6 +7012,7 @@ final class EchoViewController: UIViewController {
     private var observedPublicationSessionID: String?
     private var publicationDiscoveryTimer: DispatchWorkItem?
     private var publicationDiscoveryInFlight = false
+    private var requestedRecoveryLease: AccountLease?
     private var publicationDiscoverySchedule: (TimeInterval, @escaping () -> Void) -> DispatchWorkItem = { delay, action in
         let item = DispatchWorkItem(block: action)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -7795,6 +7837,7 @@ final class EchoViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         presentationVisible = true
+        resetReviewStatus()
         cloudOrb.active = true
         startAutomaticPublicationObservation()
         guard validateEchoAccountLease(at: .request, reason: "viewDidAppear") else {
@@ -7811,6 +7854,7 @@ final class EchoViewController: UIViewController {
         if conversationSheet != nil { return }
         presentationVisible = false
         cloudOrb.active = false
+        resetReviewStatus()
         publicationDiscoveryTimer?.cancel()
         publicationObservers.values.forEach { $0.suspend() }
         DialogEngineManager.shared.cancelPendingVoiceLaunch(id: activeVoiceLaunchAttempt?.id)
@@ -7910,6 +7954,11 @@ final class EchoViewController: UIViewController {
         showMemoriesButton.addTarget(self, action: #selector(showOrganizedMemories), for: .touchUpInside)
         showMemoriesButton.isHidden = true
         conversationContent.addSubview(showMemoriesButton)
+        publicationRefreshButton.setImage(UIImage(systemName: "arrow.clockwise"), for: .normal)
+        publicationRefreshButton.accessibilityLabel = "核实本场进度"
+        publicationRefreshButton.addTarget(self, action: #selector(refreshPublication), for: .touchUpInside)
+        publicationRefreshButton.isHidden = true
+        conversationContent.addSubview(publicationRefreshButton)
         finishTextButton.setTitle("结束文字对话并整理", for: .normal)
         finishTextButton.titleLabel?.font = DJDesignTokens.Font.label(12)
         finishTextButton.addTarget(self, action: #selector(finishTextTapped), for: .touchUpInside)
@@ -7960,7 +8009,7 @@ final class EchoViewController: UIViewController {
         voiceStatusView.addSubview(voiceStatusLabel)
 
         [
-            scenicView, conversationContent, cloudOrb, composer, expandReplyButton, showMemoriesButton, finishTextButton,
+            scenicView, conversationContent, cloudOrb, composer, expandReplyButton, showMemoriesButton, publicationRefreshButton, finishTextButton,
             personaBadgeView,
             messageCenterBellButton,
             personaAvatarView,
@@ -8041,6 +8090,11 @@ final class EchoViewController: UIViewController {
             showMemoriesButton.topAnchor.constraint(equalTo: voiceStatusView.bottomAnchor, constant: 2),
             showMemoriesButton.centerXAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.centerXAnchor),
             showMemoriesButton.heightAnchor.constraint(equalToConstant: 28),
+            showMemoriesButton.widthAnchor.constraint(lessThanOrEqualTo: conversationContent.frameLayoutGuide.widthAnchor, constant: -104),
+            publicationRefreshButton.centerYAnchor.constraint(equalTo: showMemoriesButton.centerYAnchor),
+            publicationRefreshButton.trailingAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.trailingAnchor, constant: -4),
+            publicationRefreshButton.widthAnchor.constraint(equalToConstant: 44),
+            publicationRefreshButton.heightAnchor.constraint(equalToConstant: 44),
             quoteBubble.topAnchor.constraint(equalTo: showMemoriesButton.bottomAnchor, constant: 8),
             quoteBubble.leadingAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.leadingAnchor, constant: 24),
             quoteBubble.trailingAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.trailingAnchor, constant: -24), quoteBottom,
@@ -8435,6 +8489,7 @@ final class EchoViewController: UIViewController {
         publicationObservers.removeAll()
         observedPublicationSessionID = nil
         lastOrganizationPresentation = nil
+        resetReviewStatus()
         typedRetry = nil
         pendingMessageCenterLease = nil
         isUserControlledLiveSessionOpen = false
@@ -8499,6 +8554,7 @@ final class EchoViewController: UIViewController {
         publicationObservers.removeAll()
         observedPublicationSessionID = nil
         lastOrganizationPresentation = nil
+        resetReviewStatus()
         typedRetry = nil
         pendingMessageCenterLease = nil
         if isUserControlledLiveSessionOpen { stopVoiceCapture() }
@@ -8563,6 +8619,7 @@ final class EchoViewController: UIViewController {
 
     @objc private func echoAppWillResignActive() {
         cloudOrb.active = false
+        resetReviewStatus()
         publicationObservers.values.forEach { $0.suspend() }
         publicationDiscoveryTimer?.cancel()
         suspendEchoForAppLifecycle(reason: "willResignActive")
@@ -14251,6 +14308,8 @@ final class EchoViewController: UIViewController {
            !identifier.hasPrefix("echoLiveMemoryRecovery") {
             if case .coverageGap = state {
                 displayText = "正在整理\n" + (text ?? "")
+            } else if observedProgress != nil, let presentation = lastOrganizationPresentation {
+                displayText = presentation.text
             } else {
                 displayText = EchoOrganizationPresentation.capture(state, partial: currentLiveMemoryPartialPublication)?.text ?? text
             }
@@ -15644,7 +15703,7 @@ final class EchoViewController: UIViewController {
         micTrailingConstraint?.isActive = false
         if live { micCenterConstraint?.isActive = true } else { micTrailingConstraint?.isActive = true }
         finishTextButton.isHidden = live || !isTypedEchoConversationOpen
-        if live { showMemoriesButton.isHidden = true }
+        if live { showMemoriesButton.isHidden = true; publicationRefreshButton.isHidden = true }
         view.setNeedsLayout()
     }
 
@@ -15811,6 +15870,7 @@ final class EchoViewController: UIViewController {
         }
         if asActive {
             currentLiveMemoryCapturePresentationCoordinatorID = coordinatorID
+            resetReviewStatus()
             presentedLiveMemoryProductSessionID = coordinator.trackedProductSessionID
             foregroundPublicationSessionID = coordinator.trackedProductSessionID
             presentedLiveMemoryAccountLease = echoAccountLease
@@ -15848,6 +15908,7 @@ final class EchoViewController: UIViewController {
         if liveMemoryCaptureCoordinator === coordinator {
             closeCanonicalTranscriptIngress()
             liveMemoryCaptureCoordinator = nil
+            if coordinator.publicationProgress != nil { startAutomaticPublicationObservation() }
             updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
             openMessagesAfterLocalClose()
         }
@@ -15985,17 +16046,26 @@ final class EchoViewController: UIViewController {
               ) else {
             return
         }
+        requestedRecoveryLease = accountLease
+        if !publicationDiscoveryInFlight { startAutomaticPublicationObservation() }
+    }
+
+    private func resumeDiscoveredOrganizations(_ discovery: EchoLiveMemoryRecoveryService.Discovery) {
+        let accountLease = discovery.lease
         // New-protocol queues have explicit original-message replay authority.
         // They must not enter the legacy read-only end/admit recovery lane.
-        let recoverySnapshots = OwnerTruthInterviewLiveTurnOutboxStore.shared.snapshots(for: accountLease)
+        let recoverySnapshots = discovery.outbox.snapshots
             .filter { $0.acceptedRecoveryProtocol == "live-recovery-v1" ||
                 ($0.preparedStartCommand?.recoveryProtocol == "live-recovery-v1" &&
                  [.mayExpose, .outcomeUnknown, .committed].contains($0.startDispatchState) && !$0.pendingTurns.isEmpty) }
         let recoveryIDs = Set(recoverySnapshots.map(\.productSessionID))
         let existing = Set(retainedLiveMemoryCaptureCoordinators.values.map(\.trackedProductSessionID))
         for snapshot in recoverySnapshots.filter({ !existing.contains($0.productSessionID)
-            && (!$0.pendingTurns.isEmpty || $0.recoveryProgress?.publication == nil
-                || $0.recoveryProgress?.publication?.state == "pending") }).prefix(2) {
+            && (!$0.pendingTurns.isEmpty || $0.recoveryProgress?.currentPublication == nil
+                || ($0.closeRequestedLastClientSequenceNumber != nil && $0.recoveryProgress?.endPositionKnown == false
+                    && $0.recoveryProgress?.currentPublication?.state != "failed")
+                || $0.recoveryProgress?.currentPublication?.state == "pending")
+        }).sorted(by: { $0.createdAt > $1.createdAt }).prefix(2) {
             let coordinator = EchoLiveMemoryCaptureCoordinator(accountLease: accountLease,
                 productSessionID: snapshot.productSessionID, recoveryEnabled: true,
                 naturalInputPolicyAvailable: { FeatureGateService.shared.requestServerPolicyManagedDecision(for: .echoTextInput).allowed },
@@ -16013,6 +16083,7 @@ final class EchoViewController: UIViewController {
         let result = EchoLiveMemoryRecoveryService().resumePendingWorkflows(
             accountLease: accountLease,
             excluding: trackedProductSessionIDs,
+            discovery: discovery,
             client: liveMemoryRecoveryReadClient,
             naturalInputPolicyAvailable: {
                 FeatureGateService.shared
@@ -16282,6 +16353,7 @@ final class EchoViewController: UIViewController {
         presentLiveMemoryRecoveryResult(.init(coordinators: [], blockedRecords: [blocked], presentationBlockedRecord: blocked), accountLease: lease)
     }
     var publicationPageIDForTesting: String? { presentedLiveMemoryProductSessionID }
+    var publicationIDsForTesting: Set<String> { Set(publicationObservers.keys) }
     func stopVoiceForTesting() { stopVoiceCapture() }
     func bindPublicationPageForTesting(lease: AccountLease, productSessionID: String) {
         skipAncillaryVoiceCloneFetchForTesting = true
@@ -16291,6 +16363,12 @@ final class EchoViewController: UIViewController {
         presentedLiveMemoryAccountLease = lease
         presentedLiveMemoryProductSessionID = productSessionID
     }
+    func setReviewStatusReadForTesting(_ read: @escaping (AccountLease, OwnerTruthLiveReviewScope, Bool,
+        @escaping (Result<OwnerTruthLiveReviewStatus, Error>) -> Void) -> Void) {
+        presentationVisible = true
+        reviewStatusRead = read
+    }
+    func refreshReviewForTesting() { refreshPublication() }
     func observePublicationForTesting(_ progress: OwnerTruthLiveRecoveryProgress,
         productSessionID: String, lease: AccountLease) {
         let observer = EchoPublicationObserver(initial: progress, request: { _ in })
@@ -16404,8 +16482,57 @@ final class EchoViewController: UIViewController {
     @objc private func showOrganizedMemories() {
         guard !isUserControlledLiveSessionOpen, let lease = echoAccountLease,
               validateEchoAccountLease(at: .ui, expected: lease, reason: "showOrganizedMemories") else { return }
-        let controller = OwnerTruthCandidateInboxViewController(accountLease: lease)
+        guard !showMemoriesButton.isHidden, presentedLiveMemoryAccountLease == lease else { return }
+        let controller = OwnerTruthCandidateInboxViewController(accountLease: lease, liveScope: reviewScope)
         navigationController?.pushViewController(controller, animated: true)
+    }
+
+    private func resetReviewStatus() {
+        reviewScope = nil; reviewStatus = nil; reviewRequestID = nil
+        reviewReadFailed = false; observedProgress = nil
+        lastOrganizationPresentation = nil
+        showMemoriesButton.setTitle("查看待确认记忆", for: .normal)
+        showMemoriesButton.isHidden = true
+        publicationRefreshButton.isHidden = true
+    }
+
+    @objc private func refreshPublication() {
+        guard let lease = echoAccountLease, lease == presentedLiveMemoryAccountLease,
+              let productID = presentedLiveMemoryProductSessionID,
+              validateEchoAccountLease(at: .request, expected: lease, reason: "refreshPublication"),
+              !isUserControlledLiveSessionOpen, !isTypedEchoConversationOpen, reviewRequestID == nil else { return }
+        if let scope = reviewScope, let progress = observedProgress,
+           reviewStatus?.indexState == .failed || progress.observationSettled || reviewReadFailed {
+            queryReviewStatus(scope, lease: lease, productID: productID, retryIndex: reviewStatus?.indexState == .failed)
+        } else if let observer = publicationObservers[productID] {
+            reviewReadFailed = false
+            observer.refresh()
+        } else { startAutomaticPublicationObservation() }
+    }
+
+    private func queryReviewStatus(_ scope: OwnerTruthLiveReviewScope, lease: AccountLease,
+                                   productID: String, retryIndex: Bool) {
+        guard reviewRequestID == nil else { return }
+        let request = UUID()
+        reviewRequestID = request
+        publicationRefreshButton.isEnabled = false
+        reviewStatusRead(lease, scope, retryIndex) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.reviewRequestID == request else { return }
+                self.reviewRequestID = nil
+                self.publicationRefreshButton.isEnabled = true
+                guard self.reviewScope == scope, self.echoAccountLease == lease,
+                      self.presentedLiveMemoryAccountLease == lease, self.presentedLiveMemoryProductSessionID == productID,
+                      let current = self.observedProgress, OwnerTruthLiveReviewScope(current) == scope,
+                      self.validateEchoAccountLease(at: .commit, expected: lease, reason: "liveReviewStatus") else { return }
+                self.reviewStatus = try? result.get()
+                self.reviewReadFailed = self.reviewStatus == nil
+                if case .failure(DreamJourneyBackendClient.ClientError.backendError(409, _)) = result {
+                    self.publicationObservers[productID]?.refresh()
+                }
+                self.renderObservedPublication(current)
+            }
+        }
     }
 
     private func startAutomaticPublicationObservation() {
@@ -16413,9 +16540,7 @@ final class EchoViewController: UIViewController {
         publicationDiscoveryTimer = nil
         guard presentationVisible, isPublicationAppActive,
               DigitalHumanContextStore.shared.current.isSelfAssistant else { return }
-        // Discovery belongs to the visible page, not to a successful read. Keep
-        // one local wake-up even while account readiness changes or disk I/O is
-        // in flight; a discarded old-lease result must not strand the page.
+        // Keep a wake-up only while the lease or discovery is unresolved.
         publicationDiscoveryTimer = publicationDiscoverySchedule(15) { [weak self] in
             self?.startAutomaticPublicationObservation()
         }
@@ -16423,17 +16548,29 @@ final class EchoViewController: UIViewController {
               validateEchoAccountLease(at: .request, expected: lease, reason: "publicationObservation") else { return }
         guard !publicationDiscoveryInFlight else { return }
         publicationDiscoveryInFlight = true
+        let store = publicationOutboxStore
         presentationPersistenceQueue.async { [weak self] in
-            guard let scan = self?.publicationOutboxStore.scan(for: lease) else { return }
+            let scan = store.scan(for: lease, discovery: true)
+            let discovery = EchoLiveMemoryRecoveryService.Discovery(lease: lease, outbox: scan,
+                followUp: EchoLiveMemoryFollowUpStore.shared.scan(for: lease),
+                checkpoints: EchoLiveMemoryCompletionCheckpointStore.shared.records(for: lease))
             let snapshots = scan.snapshots
                 .filter { $0.acceptedRecoveryProtocol == "live-recovery-v1" && $0.isClosing }
                 .sorted { $0.createdAt > $1.createdAt }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.publicationDiscoveryInFlight = false
-                guard self.presentationVisible, self.isPublicationAppActive,
-                      self.echoAccountLease == lease else { return }
-                self.applyPublicationSnapshots(Array(snapshots.prefix(2)), lease: lease, complete: scan.isComplete)
+                guard self.presentationVisible, self.isPublicationAppActive, self.echoAccountLease == lease,
+                      self.validateEchoAccountLease(at: .commit, expected: lease, reason: "publicationDiscovery") else { return }
+                if scan.isComplete {
+                    self.publicationDiscoveryTimer?.cancel()
+                    self.publicationDiscoveryTimer = nil
+                }
+                self.applyPublicationSnapshots(snapshots, lease: lease, complete: scan.isComplete)
+                if self.requestedRecoveryLease == lease {
+                    self.requestedRecoveryLease = nil
+                    self.resumeDiscoveredOrganizations(discovery)
+                }
             }
         }
     }
@@ -16441,15 +16578,19 @@ final class EchoViewController: UIViewController {
     private func applyPublicationSnapshots(_ snapshots: [OwnerTruthInterviewLiveTurnOutboxSnapshot], lease: AccountLease, complete: Bool) {
         guard echoAccountLease == lease else { return }
         verifyRetainedRecoveryReadOnly()
-        let kept = Set(snapshots.map(\.productSessionID))
+        let displayed = foregroundPublicationSessionID ?? snapshots.first?.productSessionID
+        var kept = Set(snapshots.lazy.filter { $0.recoveryProgress?.observationSettled != true }
+            .prefix(2).map(\.productSessionID))
+        if let displayed, snapshots.contains(where: { $0.productSessionID == displayed }) { kept.insert(displayed) }
         for key in Array(publicationObservers.keys) where complete && !kept.contains(key) {
             publicationObservers.removeValue(forKey: key)?.suspend()
         }
         if !isUserControlledLiveSessionOpen, !isTypedEchoConversationOpen,
            activeVoiceLaunchAttempt?.isActive != true,
-           let newest = snapshots.first,
+           let newest = snapshots.first(where: { $0.productSessionID == displayed }),
            foregroundPublicationSessionID == nil || foregroundPublicationSessionID == newest.productSessionID {
             if presentedLiveMemoryProductSessionID != newest.productSessionID {
+                resetReviewStatus()
                 PrivacySafeDiagnostics.log(subsystem: "EchoPublicationObservation", event: "pageOwnerSelected",
                     states: ["source": "durableClosingScene", "publication": newest.recoveryProgress?.publication?.state ?? "unknown"],
                     correlations: ["workflow": PrivacySafeDiagnostics.correlationHash(newest.productSessionID)])
@@ -16457,7 +16598,7 @@ final class EchoViewController: UIViewController {
             presentedLiveMemoryProductSessionID = newest.productSessionID
             presentedLiveMemoryAccountLease = lease
         }
-        for snapshot in snapshots.prefix(2) {
+        for snapshot in snapshots where kept.contains(snapshot.productSessionID) {
             let productID = snapshot.productSessionID
             guard let start = snapshot.preparedStartCommand, let vault = OwnerTruthVaultID(lease.vaultId) else { continue }
             if productID == presentedLiveMemoryProductSessionID { observedPublicationSessionID = productID }
@@ -16508,10 +16649,16 @@ final class EchoViewController: UIViewController {
                       !self.isUserControlledLiveSessionOpen, !self.isTypedEchoConversationOpen,
                       self.activeVoiceLaunchAttempt?.isActive != true else { return }
                 self.currentLiveMemoryCapturePresentationState = .statusUnknown
+                if let progress = self.publicationObservers[productID]?.latest, progress.hasGaps {
+                    self.renderObservedPublication(progress); return
+                }
+                self.resetReviewStatus()
+                self.publicationRefreshButton.isHidden = false
+                self.publicationRefreshButton.isEnabled = true
                 self.renderVoiceStatus(text: EchoOrganizationPresentation.capture(.statusUnknown)?.text,
                     isVisible: true, accessibilityIdentifier: "echoLiveMemoryStatusUnknown")
             }
-            observer.onProgress = { [weak self] (progress: OwnerTruthLiveRecoveryProgress) in
+            observer.onAdvance = { [weak self] (progress: OwnerTruthLiveRecoveryProgress) in
                 guard let self, self.echoAccountLease == lease else { return }
                 // The existing store enforces monotonic progress and the original scene binding.
                 self.presentationPersistenceQueue.async {
@@ -16523,6 +16670,9 @@ final class EchoViewController: UIViewController {
                             event: "progressPersistenceFailed", states: ["source": "statusRead"])
                     }
                 }
+            }
+            observer.onProgress = { [weak self] progress in
+                guard let self, self.echoAccountLease == lease else { return }
                 if self.presentedLiveMemoryProductSessionID == productID,
                    self.presentedLiveMemoryAccountLease == lease {
                     self.renderObservedPublication(progress)
@@ -16549,17 +16699,53 @@ final class EchoViewController: UIViewController {
     private func renderObservedPublication(_ progress: OwnerTruthLiveRecoveryProgress) {
         guard !isUserControlledLiveSessionOpen, !isTypedEchoConversationOpen,
               activeVoiceLaunchAttempt?.isActive != true else { return }
-        let state: EchoLiveMemoryCaptureState
-        switch progress.publication?.state {
-        case "published": state = .pendingReview
-        case "noChange": state = .empty
-        case "failed": state = .terminalFailure(code: progress.publication?.failureCode ?? "recoverySnapshotFailed")
-        default: state = .organizing
+        if let prior = observedProgress, !progress.canFollow(prior) { return }
+        if let binding = progress.sessionBinding, binding.productSessionId != presentedLiveMemoryProductSessionID { return }
+        let scope = progress.sessionBinding == nil ? nil : OwnerTruthLiveReviewScope(progress)
+        if scope != reviewScope {
+            resetReviewStatus()
+            reviewScope = scope
         }
-        guard let presentation = EchoOrganizationPresentation.capture(state, partial: progress.publication?.isPartial == true) else { return }
+        observedProgress = progress
+        if let scope, let lease = echoAccountLease, let productID = presentedLiveMemoryProductSessionID,
+           reviewStatus == nil, !reviewReadFailed, presentationVisible {
+            queryReviewStatus(scope, lease: lease, productID: productID, retryIndex: false)
+        }
+        let state: EchoLiveMemoryCaptureState
+        if progress.currentPublication?.state == "failed" {
+            state = .terminalFailure(code: progress.publication?.failureCode ?? "recoverySnapshotFailed")
+        } else if !progress.publicationComplete {
+            state = progress.endPositionKnown && !progress.rangePageTruncated ? .organizing : .statusUnknown
+        } else if let status = reviewStatus {
+            state = status.pendingCount > 0 ? .pendingReview : .empty
+        } else if scope != nil {
+            state = .organizing
+        } else {
+            state = progress.publication?.state == "published" ? .pendingReview : .empty
+        }
+        guard var presentation = EchoOrganizationPresentation.capture(state, partial: progress.hasGaps) else { return }
+        if let scope {
+            var text = presentation.text
+            if let status = reviewStatus {
+                if progress.publicationComplete && status.pendingCount == 0 {
+                    text = progress.publication?.state == "noChange" && scope.snapshotRevision == 1
+                        ? "整理完成，本次没有新增记忆" : "整理完成，本场无待确认记忆"
+                }
+                switch status.indexState {
+                case .none: break
+                case .syncing: text += "\n已保存，正在同步"
+                case .failed: text += "\n已保存，同步待重试"
+                case .ready: text += "\n回响已可查询"
+                }
+            } else {
+                text = (progress.publicationComplete ? "" : text + "\n") +
+                    (reviewReadFailed ? "待确认状态待核实" : "正在核对待确认记忆")
+            }
+            presentation = .init(phase: presentation.phase, text: text)
+        }
         lastOrganizationPresentation = presentation
         currentLiveMemoryCapturePresentationState = state
-        currentLiveMemoryPartialPublication = progress.publication?.isPartial == true
+        currentLiveMemoryPartialPublication = progress.hasGaps
         let identifier: String
         switch state {
         case .pendingReview: identifier = "echoLiveMemoryPendingReview"
@@ -16568,7 +16754,16 @@ final class EchoViewController: UIViewController {
         default: identifier = "echoLiveMemoryOrganizing"
         }
         renderVoiceStatus(text: presentation.text, isVisible: true, accessibilityIdentifier: identifier)
-        showMemoriesButton.isHidden = state != .pendingReview
+        if let status = reviewStatus {
+            showMemoriesButton.setTitle("查看本场待确认记忆（\(status.pendingCount)）", for: .normal)
+            showMemoriesButton.isHidden = status.pendingCount == 0
+        } else {
+            showMemoriesButton.setTitle("查看全部待确认记忆", for: .normal)
+            showMemoriesButton.isHidden = scope != nil || progress.currentPublication?.state != "published"
+        }
+        publicationRefreshButton.isHidden = progress.currentPublication?.state == "failed"
+        publicationRefreshButton.isEnabled = reviewRequestID == nil
+        publicationRefreshButton.accessibilityLabel = reviewStatus?.indexState == .failed ? "重试回响同步" : "核实本场进度"
     }
 
     private func renderLiveMemoryCaptureState(_ state: EchoLiveMemoryCaptureState) {
@@ -16591,6 +16786,7 @@ final class EchoViewController: UIViewController {
             return
         }
         guard !isUserControlledLiveSessionOpen else { return }
+        if observedProgress != nil { resetReviewStatus() }
         showMemoriesButton.isHidden = state != .pendingReview
         switch state {
         case .live:

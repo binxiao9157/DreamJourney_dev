@@ -18627,17 +18627,43 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
         return .success(decision)
     }
     func fetchOwnerTruthLiveThemes(lease: AccountLease, after: String? = nil,
+        scope: OwnerTruthLiveReviewScope? = nil,
         completion: @escaping (Result<OwnerTruthLiveThemePage, Error>) -> Void) {
         guard lease.subjectId == currentUserID,
               accountLeaseRuntime.validate(lease, at: .request).allowed else {
             completion(.failure(ClientError.accountScopeChanged)); return
         }
-        let query = after.map { "?after=\(pathComponent($0))" } ?? ""
+        let fields = [scope?.query, after.map { "after=\(pathComponent($0))" }].compactMap { $0 }
+        let query = fields.isEmpty ? "" : "?" + fields.joined(separator: "&")
         boundedOwnerTruthRead(accountLease: lease, resource: .liveThemeList,
             path: "/v2/vaults/\(pathComponent(lease.vaultId))/live-memory-themes\(query)",
             readContext: OwnerTruthReadContext(resource: .liveThemeList),
-            decode: { try OwnerTruthLiveThemePage(object: $0, lease: lease) },
+            decode: {
+                try scope?.validate($0)
+                return try OwnerTruthLiveThemePage(object: $0, lease: lease)
+            },
             completion: { completion($0.result) })
+    }
+    func liveReviewStatus(lease: AccountLease, scope: OwnerTruthLiveReviewScope, retryIndex: Bool,
+        completion: @escaping (Result<OwnerTruthLiveReviewStatus, Error>) -> Void) {
+        let path = "/v2/vaults/\(pathComponent(lease.vaultId))/live-memory-themes"
+        guard retryIndex else {
+            boundedOwnerTruthRead(accountLease: lease, resource: .liveThemeList,
+                path: path + "?" + scope.query + "&statusOnly=true",
+                readContext: OwnerTruthReadContext(resource: .liveThemeList),
+                decode: { try OwnerTruthLiveReviewStatus($0, scope: scope) },
+                completion: { completion($0.result) })
+            return
+        }
+        switch themeDecision(lease) {
+        case .failure(let error): completion(.failure(error))
+        case .success(let decision):
+            requestJSON(path: path + "/retry-index", method: .post, payload: scope.payload,
+                authPolicy: .userRequired, allowsRefresh: false, allowsRecoveryRefresh: false,
+                applicationLease: lease, sessionUserId: lease.subjectId, featureDecision: decision) { result in
+                    completion(result.flatMap { object in Result { try OwnerTruthLiveReviewStatus(object, scope: scope) } })
+                }
+        }
     }
     func previewOwnerTruthLiveTheme(lease: AccountLease, theme: OwnerTruthLiveTheme, commandID: String,
         edits: [String: String], rejecting: Bool,
