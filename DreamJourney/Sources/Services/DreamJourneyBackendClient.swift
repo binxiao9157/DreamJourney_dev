@@ -4525,6 +4525,9 @@ struct EchoMemoryGrounding: Equatable {
 
     let outcome: EchoMemoryGroundingOutcome
     let handoff: EchoMemoryGroundingHandoff
+    private(set) var reason: String?
+    private(set) var selectedCount: Int?
+    private(set) var adoptedCount: Int?
 
     init?(json: [String: Any]) {
         guard json["schemaVersion"] as? String == Self.schemaVersion,
@@ -4536,6 +4539,12 @@ struct EchoMemoryGrounding: Equatable {
         }
         self.outcome = outcome
         self.handoff = handoff
+        reason = (json["reason"] as? String).map { PrivacySafeDiagnostics.safeCode($0, fallback: "redacted") }
+        if let selected = json["selectedCount"] as? Int, let adopted = json["adoptedCount"] as? Int,
+           selected >= 0, adopted >= 0, adopted <= selected {
+            selectedCount = selected
+            adoptedCount = adopted
+        }
     }
 
     init(outcome: EchoMemoryGroundingOutcome, handoff: EchoMemoryGroundingHandoff) {
@@ -4564,18 +4573,12 @@ struct EchoAnswer: Equatable {
     }
 
     var signalsMemoryGap: Bool {
-        if memoryGrounding.outcome == .gap {
-            return true
-        }
-        // A grounded partial answer can mention missing evidence in a
-        // later sentence. Do not reclassify an explicit owner decision
-        // from that substring. Inferred legacy grounding still needs it.
-        if hasExplicitGrounding, memoryGrounding.outcome == .grounded,
-           memoryGrounding.handoff == .none, contextVersion == "echo-context-v4-owner",
-           provider == "deepseek", citations.contains(where: { $0.source == "ownerTruthMemoryProjection" }) {
-            return Self.containsLegacyGap(String(text.prefix { $0 != "。" }))
-        }
-        return Self.containsLegacyGap(text)
+        hasExplicitGrounding ? memoryGrounding.outcome == .gap : Self.containsLegacyGap(text)
+    }
+
+    var citationCount: Int {
+        guard memoryGrounding.outcome == .grounded, !signalsMemoryGap else { return 0 }
+        return citations.filter { ["archive", "kbFact", "care", "ownerTruthMemoryProjection"].contains($0.source) }.count
     }
 
     private static func containsLegacyGap(_ normalized: String) -> Bool {
@@ -4600,8 +4603,10 @@ struct EchoAnswer: Equatable {
         self.contextTraceId = Self.nonEmptyString(json["contextTraceId"]) ?? ""
         self.contextVersion = Self.nonEmptyString(json["contextVersion"]) ?? ""
         self.fallbackReason = Self.nonEmptyString(json["fallbackReason"])
+        var seen = Set<[String]>()
         let citations = (json["citations"] as? [[String: Any]] ?? [])
             .compactMap(EchoAnswerCitation.init(json:))
+            .filter { seen.insert([$0.source, $0.refId, $0.contentHash ?? ""]).inserted }
         self.citations = citations
         if let object = json["memoryGrounding"] as? [String: Any],
            let memoryGrounding = EchoMemoryGrounding(json: object) {
@@ -4631,6 +4636,9 @@ struct EchoAnswer: Equatable {
 /// before this value can reach local diagnostics or an exported evidence bundle.
 struct EchoAnswerGroundingQAEvidence: Codable, Equatable {
     let schemaVersion: Int
+    let selectedCount: Int?
+    let adoptedCount: Int?
+    let reason: String?
     let outcome: String
     let handoff: String
     let contextTraceIdDigest: String?
@@ -4645,7 +4653,10 @@ struct EchoAnswerGroundingQAEvidence: Codable, Equatable {
         outcome = answer.memoryGrounding.outcome.rawValue
         handoff = answer.memoryGrounding.handoff.rawValue
         contextTraceIdDigest = Self.digestIfPresent(answer.contextTraceId)
-        citationCount = answer.citations.count
+        selectedCount = answer.memoryGrounding.selectedCount
+        adoptedCount = answer.memoryGrounding.adoptedCount
+        reason = answer.memoryGrounding.reason
+        citationCount = answer.citationCount
         citationSources = Array(Set(answer.citations.map(\.source))).sorted()
         citationRefDigests = answer.citations.map { Self.digest($0.refId) }
         citationContentHashDigests = answer.citations.compactMap { citation in
@@ -4659,6 +4670,7 @@ struct EchoAnswerGroundingQAEvidence: Codable, Equatable {
     func panelLines(prefix: String = "answer") -> [String] {
         [
             "\(prefix) grounding: \(outcome) handoff=\(handoff)",
+            "\(prefix) selected=\(selectedCount.map(String.init) ?? "-") adopted=\(adoptedCount.map(String.init) ?? "-") returned=\(citationCount) reason=\(reason ?? "-")",
             "\(prefix) citations: \(citationCount) sources=\(citationSources.joined(separator: ","))",
             "\(prefix) traceHash: \(contextTraceIdDigest ?? "none")",
             "\(prefix) fallback: \(fallbackReason ?? "none")",

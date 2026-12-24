@@ -387,6 +387,11 @@ struct EchoArchiveContextStatus: Equatable {
 
     static let empty = EchoArchiveContextStatus(totalItemCount: 0, availableItemCount: 0)
 
+    static func personal(count: Int, mode: DigitalHumanMode) -> Self {
+        guard count > 0, mode != .silent else { return .empty }
+        return Self(totalItemCount: count, availableItemCount: count, mode: mode)
+    }
+
     var hasAvailableContext: Bool {
         availableItemCount > 0
     }
@@ -1795,6 +1800,10 @@ final class EchoViewModel {
     func refreshArchiveContextStatus() {
         guard !isNeutralSafetyMode else { return }
         context = contextStore.current
+        if context.isSelfAssistant || context.mode == .silent {
+            setArchiveStatus(.empty)
+            return
+        }
         memoryManager.refreshForCurrentContext()
         let providedStatus = archiveContextStatusProvider()
         archiveContextStatus = EchoArchiveContextStatus(
@@ -1803,6 +1812,17 @@ final class EchoViewModel {
             mode: context.mode
         )
         onArchiveContextStatusChange?(archiveContextStatus)
+    }
+
+    func displayPersonalCitations(_ count: Int) {
+        guard context.isSelfAssistant else { return }
+        setArchiveStatus(.personal(count: count, mode: context.mode))
+    }
+
+    private func setArchiveStatus(_ status: EchoArchiveContextStatus) {
+        guard status != archiveContextStatus else { return }
+        archiveContextStatus = status
+        onArchiveContextStatusChange?(status)
     }
 
     @discardableResult

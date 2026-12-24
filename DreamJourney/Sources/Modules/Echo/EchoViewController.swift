@@ -628,6 +628,7 @@ private struct EchoLivePlaybackReceipt {
 
 /// Serialize the terminal receipt behind the matching player-start acknowledgement.
 private final class EchoLiveTurnDelivery {
+    let citationCount: Int
     let lease: AccountLease
     let session: String
     let turn: String
@@ -640,7 +641,8 @@ private final class EchoLiveTurnDelivery {
     private var terminal: String?
 
     init(lease: AccountLease, session: String, turn: String, answer: String,
-         text: String, sealed: LiveSealedQuestion?) {
+         text: String, sealed: LiveSealedQuestion?, citationCount: Int) {
+        self.citationCount = citationCount
         self.lease = lease; self.session = session; self.turn = turn
         self.answer = answer; self.text = text; self.sealed = sealed
     }
@@ -8392,6 +8394,7 @@ final class EchoViewController: UIViewController {
     }
 
     private func rebindEchoAccountScope(reason: String) {
+        viewModel.displayPersonalCitations(0)
         DialogEngineManager.shared.cancelPendingVoiceLaunch(id: activeVoiceLaunchAttempt?.id)
         activeVoiceLaunchAttempt?.cancelIfPending()
         activeVoiceLaunchAttempt = nil
@@ -10227,6 +10230,7 @@ final class EchoViewController: UIViewController {
 
     private func showLivePlaybackStart(_ receipt: EchoLivePlaybackReceipt) {
         guard let delivery = receipt.delivery else { return }
+        viewModel.displayPersonalCitations(delivery.citationCount)
         delivery.start()
         // A visible subtitle is ephemeral until this attempt really finishes.
         quoteLabel.beginReply()
@@ -14635,6 +14639,7 @@ final class EchoViewController: UIViewController {
                         return
                     }
                     if personal {
+                        self.viewModel.displayPersonalCitations(answer.citationCount)
                         self.typedRetry = nil
                         self.appendTranscript(text: replyText, isUser: false)
                         self.viewModel.recordDeliveredReply(replyText, appendTranscript: false)
@@ -14653,7 +14658,7 @@ final class EchoViewController: UIViewController {
                         ],
                         counts: [
                             "answerLength": replyText.count,
-                            "citationCount": answer.citations.count,
+                            "citationCount": answer.citationCount,
                         ],
                         correlations: ["turn": turnID]
                     )
@@ -14772,6 +14777,7 @@ final class EchoViewController: UIViewController {
     ) {
         let context = DigitalHumanContextStore.shared.current
         pendingMemoryGapHandoff = nil
+        if context.isSelfAssistant { viewModel.displayPersonalCitations(0) }
         updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
         let routeDecision = echoV4IdentityRouteDecision(
             for: context,
@@ -14871,7 +14877,7 @@ final class EchoViewController: UIViewController {
                         )
                         let delivery = personal ? EchoLiveTurnDelivery(lease: accountLease,
                             session: productSessionID, turn: clientTurnID, answer: answer.answerId,
-                            text: replyText, sealed: sealed) : nil
+                            text: replyText, sealed: sealed, citationCount: answer.citationCount) : nil
                         guard answer.shouldPlay else {
                             delivery?.finish(completed: false)
                             self.failLiveEchoAnswer(message: "已找回上次回答，未重复播放", lifecycleToken: lifecycleToken)
@@ -14895,7 +14901,7 @@ final class EchoViewController: UIViewController {
                             ],
                             counts: [
                                 "answerLength": replyText.count,
-                                "citationCount": answer.citations.count,
+                                "citationCount": answer.citationCount,
                             ],
                             correlations: ["turn": turnID]
                         )

@@ -113,6 +113,9 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
     }
 
     private func configureReadLifecycle() {
+        for name: Notification.Name in [.djAccountLifecycleWillTeardown, .djUserDidLogout, .djRecoveryAuthorityEpochDidChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(authorityChanged), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(applicationDidEnterBackground),
@@ -125,6 +128,14 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+    }
+
+    @objc private nonisolated func authorityChanged() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { failClosedForAccountChange() }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.failClosedForAccountChange() }
+        }
     }
 
     @objc private func applicationDidEnterBackground() {
@@ -237,6 +248,8 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
         activeReadID = readID
         isLoading = true
         refreshButton.isEnabled = false
+        profile = nil
+        tableView.reloadData()
         statusLabel.text = "正在归纳正式记忆..."
         statusLabel.isHidden = false
         let handle = profileClient.fetchOwnerTruthPersonMemoryProfileRead(
@@ -261,9 +274,14 @@ final class OwnerTruthPersonMemoryProfileViewController: UIViewController {
                 switch outcome.result {
                 case .success(let profile):
                     self.profile = profile
-                    self.statusLabel.text = profile.state == .empty
-                        ? "还没有正式记忆。确认后的内容会在这里持续整理为一份人生记录。"
-                        : nil
+                    switch profile.state {
+                    case .empty:
+                        self.statusLabel.text = "还没有正式记忆。确认后的内容会在这里持续整理为一份人生记录。"
+                    case .stale:
+                        self.statusLabel.text = "归纳暂未完成，当前仅展示已核实的内容。可刷新重试。"
+                    case .ready:
+                        self.statusLabel.text = nil
+                    }
                     self.statusLabel.isHidden = profile.state == .ready
                     self.tableView.reloadData()
                     logOwnerTruthReadUICommit(
@@ -651,6 +669,9 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
     }
 
     private func configureReadLifecycle() {
+        for name: Notification.Name in [.djAccountLifecycleWillTeardown, .djUserDidLogout, .djRecoveryAuthorityEpochDidChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(authorityChanged), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(applicationDidEnterBackground),
@@ -663,6 +684,14 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
             name: UIApplication.willEnterForegroundNotification,
             object: nil
         )
+    }
+
+    @objc private nonisolated func authorityChanged() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { failClosedForAccountChange() }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.failClosedForAccountChange() }
+        }
     }
 
     @objc private func applicationDidEnterBackground() {
@@ -874,7 +903,7 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    private func load(reset: Bool) {
+    private func load(reset: Bool, restoring anchor: OwnerTruthRecordID? = nil, remainingPages: Int = 0) {
         guard accountLeaseRuntime.validate(accountLease, at: .request).allowed,
               let vaultID else {
             failClosedForAccountChange()
@@ -945,6 +974,15 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
                         : self.activeFilterSummary
                     self.statusLabel.isHidden = !self.items.isEmpty && self.activeFilterSummary == nil
                     self.tableView.reloadData()
+                    if let anchor {
+                        let sections = self.memorySections
+                        if let section = sections.firstIndex(where: { $0.items.contains { $0.id == anchor } }),
+                           let row = sections[section].items.firstIndex(where: { $0.id == anchor }) {
+                            self.tableView.scrollToRow(at: IndexPath(row: row, section: section), at: .top, animated: false)
+                        } else if remainingPages > 0, self.nextCursor != nil {
+                            self.load(reset: false, restoring: anchor, remainingPages: remainingPages - 1)
+                        }
+                    }
                     #if UI_QA_SIMULATOR && targetEnvironment(simulator)
                     if self.viewIfLoaded?.window == nil {
                         self.hasPendingPageRenderForUIQA = true
@@ -961,6 +999,28 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
                         sink: self.readUIDiagnosticSink
                     )
                 case .failure(let error):
+                    if let clientError = error as? DreamJourneyBackendClient.ClientError,
+                       case let .backendError(status, context) = clientError {
+                        if status == 401 || status == 403 {
+                            self.failClosedForAccountChange()
+                            return
+                        }
+                        if status == 409, context.code == "ownerTruthFormalMemoryConflict" {
+                            let previous = self.tableView.indexPathsForVisibleRows?
+                                .compactMap { self.memory(at: $0)?.id }.first ?? self.items.last?.id
+                            let pages = self.items.count / query.limit + 1
+                            self.selectedPublicationMemoryIDs.removeAll()
+                            self.updateNavigationItems()
+                            self.items.removeAll()
+                            self.nextCursor = nil
+                            self.tableView.reloadData()
+                            // One restart, bounded by the previously loaded range.
+                            if cursor != nil, anchor == nil, let previous {
+                                self.load(reset: true, restoring: previous, remainingPages: pages)
+                                return
+                            }
+                        }
+                    }
                     self.statusLabel.text = "正式记忆读取失败。\n\(error.localizedDescription)"
                     self.statusLabel.isHidden = false
                     logOwnerTruthReadUICommit(
@@ -1033,6 +1093,8 @@ final class OwnerTruthFormalMemoryListViewController: UIViewController {
     }
 
     private func failClosedForAccountChange() {
+        searchWorkItem?.cancel()
+        selectedPublicationMemoryIDs.removeAll()
         activeReadHandle?.cancel()
         activeReadHandle = nil
         activeReadID = nil

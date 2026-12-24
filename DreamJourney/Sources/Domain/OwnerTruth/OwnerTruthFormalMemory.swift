@@ -267,6 +267,7 @@ struct OwnerTruthPersonMemoryDimension: Equatable, Sendable, Identifiable {
 enum OwnerTruthPersonMemoryProfileState: String, Equatable, Sendable {
     case ready
     case empty
+    case stale
 }
 
 struct OwnerTruthPersonMemoryParagraphEvidence: Equatable, Sendable {
@@ -363,6 +364,8 @@ struct OwnerTruthPersonLifeRecord: Equatable, Sendable {
             guard paragraphs.isEmpty, text == nil else {
                 throw OwnerTruthFormalMemoryContractError.invalidProfile("空人生记录不得携带正文")
             }
+        case .stale:
+            throw OwnerTruthFormalMemoryContractError.invalidProfile("人生记录正文不是当前版本")
         }
         self.state = state
         self.title = title
@@ -440,7 +443,7 @@ struct OwnerTruthPersonLifeStoryChapter: Equatable, Sendable, Identifiable {
 
 struct OwnerTruthPersonLifeStory: Equatable, Sendable {
     static let schemaVersion = "owner-truth-biography-projection-v1"
-    static let algorithmVersion = "evidence-bound-person-model-v2"
+    static let algorithmVersion = OwnerTruthPersonMemoryProfile.algorithmVersion
 
     let state: OwnerTruthPersonMemoryProfileState
     let title: String
@@ -505,6 +508,8 @@ struct OwnerTruthPersonLifeStory: Equatable, Sendable {
                   documentVersion != nil, sourceFingerprint != nil else {
                 throw OwnerTruthFormalMemoryContractError.invalidProfile("空人生记录不得携带篇章")
             }
+        case .stale:
+            throw OwnerTruthFormalMemoryContractError.invalidProfile("人生篇章不是当前版本")
         }
         self.state = state
         self.title = title
@@ -518,7 +523,7 @@ struct OwnerTruthPersonLifeStory: Equatable, Sendable {
 
 struct OwnerTruthPersonMemoryModelSummary: Equatable, Sendable {
     static let schemaVersion = "owner-truth-person-memory-model-v1"
-    static let algorithmVersion = "evidence-bound-person-model-v2"
+    static let algorithmVersion = OwnerTruthPersonMemoryProfile.algorithmVersion
 
     let modelVersion: String
     let sourceFingerprint: String
@@ -576,7 +581,7 @@ struct OwnerTruthPersonMemoryModelSummary: Equatable, Sendable {
 
 struct OwnerTruthPersonMemoryProfile: Equatable, Sendable {
     static let schemaVersion = "owner-truth-person-memory-profile-v2"
-    static let algorithmVersion = "evidence-bound-person-model-v2"
+    static let algorithmVersion = "evidence-bound-person-model-v3"
 
     let vaultID: OwnerTruthVaultID
     let state: OwnerTruthPersonMemoryProfileState
@@ -613,19 +618,31 @@ struct OwnerTruthPersonMemoryProfile: Equatable, Sendable {
             throw OwnerTruthFormalMemoryContractError.invalidProfile("人物记忆维度缺失、重复或顺序错误")
         }
         let supportingMemoryIDs = Set(dimensions.flatMap(\.supportingMemoryIDs))
+        let contentState: OwnerTruthPersonMemoryProfileState = state == .stale ? .ready : state
         guard supportingMemoryIDs.count == memoryCount,
-              (state == .ready) == (memoryCount > 0) else {
+              (contentState == .ready) == (memoryCount > 0) else {
             throw OwnerTruthFormalMemoryContractError.invalidProfile("画像状态与正式记忆数量不一致")
+        }
+        if state == .stale || object["contentCurrent"] != nil {
+            guard let current = object["contentCurrent"] as? NSNumber,
+                  CFGetTypeID(current) == CFBooleanGetTypeID(), current.boolValue else {
+                throw OwnerTruthFormalMemoryContractError.invalidProfile("人生记录已变化，请刷新重试")
+            }
+        }
+        if state == .stale || object["derivationState"] != nil {
+            guard object["derivationState"] as? String == (state == .stale ? "stale" : "ready") else {
+                throw OwnerTruthFormalMemoryContractError.invalidProfile("归纳状态与正文不一致")
+            }
         }
         let lifeRecord = try Self.parseLifeRecord(
             from: object,
             dimensions: dimensions,
-            expectedState: state
+            expectedState: contentState
         )
         let lifeStory = try Self.parseLifeStory(
             from: object,
             legacyLifeRecord: lifeRecord,
-            expectedState: state,
+            expectedState: contentState,
             expectedMemoryCount: memoryCount
         )
         guard memoryModel.modelVersion == profileVersion,
@@ -635,7 +652,34 @@ struct OwnerTruthPersonMemoryProfile: Equatable, Sendable {
                 "人物记忆模型、人生记录与正式记忆版本不一致"
             )
         }
-        let updatedAt = try Self.parseUpdatedAt(from: object, expectedState: state)
+        if state == .stale {
+            let ids = lifeStory.chapters.flatMap(\.supportingMemoryIDs)
+            let versions = lifeStory.chapters.flatMap(\.supportingMemoryVersionIDs)
+            let evidence = Dictionary(uniqueKeysWithValues: zip(ids, versions))
+            let paragraphs = lifeRecord.paragraphEvidence + lifeStory.chapters.flatMap(\.paragraphEvidence)
+            guard object["staleReason"] as? String == "derivationFailed",
+                  object["rebuildMode"] as? String == "staleFallback",
+                  OwnerTruthFormalMemoryContract.sha256(object["sourceFingerprint"]) != nil,
+                  memoryModel.sourceFingerprint == lifeStory.sourceFingerprint,
+                  Set(ids) == supportingMemoryIDs, Set(versions).count == memoryCount,
+                  dimensions.allSatisfy({ dimension in
+                      Set(dimension.supportingMemoryIDs.compactMap { evidence[$0] })
+                          == Set(dimension.supportingMemoryVersionIDs)
+                  }),
+                  lifeRecord.paragraphEvidence.count == lifeRecord.paragraphs.count,
+                  Set(lifeStory.chapters.flatMap(\.paragraphs)).isSubset(of: lifeRecord.paragraphs),
+                  Set(lifeRecord.paragraphs).isSubset(of:
+                    lifeStory.chapters.flatMap(\.paragraphs) + [lifeStory.overview].compactMap { $0 }
+                  ),
+                  paragraphs.allSatisfy({ item in
+                      zip(item.supportingMemoryIDs, item.supportingMemoryVersionIDs).allSatisfy {
+                          evidence[$0.0] == $0.1
+                      }
+                  }) else {
+                throw OwnerTruthFormalMemoryContractError.invalidProfile("无法核实当前内容，请刷新重试")
+            }
+        }
+        let updatedAt = try Self.parseUpdatedAt(from: object, expectedState: contentState)
         vaultID = expectedVaultID
         self.state = state
         self.profileVersion = profileVersion

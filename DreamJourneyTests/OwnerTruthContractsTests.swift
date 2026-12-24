@@ -1849,6 +1849,42 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testMessageBellKeepsLiveAndTypedCaptureOpenUntilExplicitExit() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let (runtime, lease) = try makeActiveRuntime()
+        for live in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let capture = EchoLiveMemoryCaptureCoordinator(accountLease: lease, client: InterviewNaturalInputClientSpy(),
+                accountLeaseRuntime: runtime, productSessionID: "message-bell", liveTurnOutboxStore: .init(rootDirectory: root),
+                naturalInputPolicyAvailable: { false }, candidateReviewPolicyAvailable: { false })
+            let controller = EchoViewController()
+            controller.bindPublicationPageForTesting(lease: lease, productSessionID: "message-bell")
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = controller
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                try? FileManager.default.removeItem(at: root)
+            }
+            controller.installLiveMemoryCaptureForTesting(accountLease: lease, coordinator: capture)
+            controller.configureRedesignedPresentationForTesting(live: live, replies: [])
+            let bell = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? InAppMessageBellButton }.first)
+            bell.sendActions(for: .touchUpInside)
+            let alert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
+            XCTAssertEqual(alert.preferredAction?.title, "继续对话")
+            XCTAssertEqual(alert.preferredAction?.style, .cancel)
+            XCTAssertTrue(alert.actions.contains { $0.title == "结束并查看" })
+            alert.dismiss(animated: false)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) { controller.presentedViewController == nil })
+            XCTAssertTrue(controller.hasActiveLiveMemoryCaptureForTesting(capture))
+            XCTAssertTrue(capture.acceptsTurns)
+            XCTAssertEqual(controller.liveLimitSessionOpenForTesting, live)
+            XCTAssertEqual(controller.typedConversationOpenForTesting, !live)
+        }
+    }
+
+    @MainActor
     func testPhaseTwoLocalCloseAllowsNewSceneBeforeRemoteDelivery() throws {
         let (runtime, lease) = try makeActiveRuntime()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -23006,8 +23042,7 @@ final class OwnerTruthContractsTests: XCTestCase {
             "小时候常在老院子里听外祖父讲故事，这些经历让我更重视家人。",
             "面对复杂工作，我习惯先拆分问题，再逐项验证。",
         ]
-        let profile = try OwnerTruthPersonMemoryProfile(
-            backendJSONObject: [
+        var object: [String: Any] = [
                 "schemaVersion": OwnerTruthPersonMemoryProfile.schemaVersion,
                 "algorithmVersion": OwnerTruthPersonMemoryProfile.algorithmVersion,
                 "state": "ready",
@@ -23092,8 +23127,9 @@ final class OwnerTruthContractsTests: XCTestCase {
                     "relationCount": 2,
                     "biographyDocumentVersion": String(repeating: "c", count: 64),
                 ],
-            ],
-            expectedVaultID: vaultID
+        ]
+        let profile = try OwnerTruthPersonMemoryProfile(
+            backendJSONObject: object, expectedVaultID: vaultID
         )
 
         XCTAssertEqual(profile.memoryCount, 2)
@@ -23140,6 +23176,36 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertTrue(displayed.contains("更新于 2026年8月25日"))
         XCTAssertFalse(page.navigationItem.rightBarButtonItems?.contains { $0.title == "记忆记录" } ?? false)
         attachMemoryPresentation(page, name: "formal-life-story")
+        XCTAssertEqual(OwnerTruthPersonMemoryProfile.algorithmVersion, "evidence-bound-person-model-v3")
+        object["state"] = "stale"
+        object["derivationState"] = "stale"
+        object["staleReason"] = "derivationFailed"
+        object["rebuildMode"] = "staleFallback"
+        object["sourceFingerprint"] = String(repeating: "d", count: 64)
+        func decode() throws -> OwnerTruthPersonMemoryProfile {
+            try OwnerTruthPersonMemoryProfile(backendJSONObject: object, expectedVaultID: vaultID)
+        }
+        XCTAssertThrowsError(try decode())
+        object["contentCurrent"] = false
+        XCTAssertThrowsError(try decode())
+        object["contentCurrent"] = true
+        client.profileResultForPresentation = try decode()
+        let degraded = OwnerTruthPersonMemoryProfileViewController(accountLease: lease,
+            profileClient: client, formalMemoryClient: client, accountLeaseRuntime: runtime)
+        degraded.loadViewIfNeeded()
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 2) {
+            self.allLabelText(in: degraded.view).contains("刷新重试")
+        })
+        let table = UITableView()
+        XCTAssertGreaterThan(degraded.tableView(table, numberOfRowsInSection: 0), 0)
+        NotificationCenter.default.post(name: .djRecoveryAuthorityEpochDidChange, object: nil)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { degraded.numberOfSections(in: table) == 0 })
+        var story = try XCTUnwrap(object["lifeStory"] as? [String: Any])
+        var chapters = try XCTUnwrap(story["chapters"] as? [[String: Any]])
+        chapters[0]["supportingMemoryVersionIds"] = [UUID().uuidString]
+        story["chapters"] = chapters
+        object["lifeStory"] = story
+        XCTAssertThrowsError(try decode())
     }
 
     func testPersonMemoryProfileRejectsGroupedRowsMasqueradingAsNarrative() throws {
@@ -45036,6 +45102,30 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testFormalMemoryCursorConflictRestartsWithoutMixingVersions() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let client = DeferredFormalMemoryReadClient(vaultID: lease.vaultId)
+        let page = OwnerTruthFormalMemoryListViewController(
+            accountLease: lease, client: client, accountLeaseRuntime: runtime
+        )
+        page.loadViewIfNeeded()
+        let table = UITableView()
+        client.completeList(at: 0, summary: "旧版", nextCursor: "cursor1")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { page.numberOfSections(in: table) == 2 })
+        page.tableView(table, didSelectRowAt: IndexPath(row: 0, section: 1))
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { client.queries.count == 2 })
+        client.conflict(at: 1)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { client.queries.count == 3 })
+        XCTAssertNil(client.queries.last?.cursor)
+        XCTAssertEqual(page.numberOfSections(in: table), 0)
+        client.completeList(at: 2, summary: "已更正")
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { page.numberOfSections(in: table) == 1 })
+        XCTAssertEqual(page.tableView(table, numberOfRowsInSection: 0), 1)
+        NotificationCenter.default.post(name: .djRecoveryAuthorityEpochDidChange, object: nil)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 1) { page.numberOfSections(in: table) == 0 })
+    }
+
+    @MainActor
     func testFormalMemoryPolicyM02SearchWhileLoadingSupersedesReadWithoutAccountError() throws {
         let (runtime, lease) = try makeActiveRuntime()
         let client = DeferredFormalMemoryReadClient(vaultID: lease.vaultId)
@@ -47371,7 +47461,14 @@ private final class DeferredFormalMemoryReadClient: OwnerTruthFormalMemoryClient
         completion(.failure(OwnerTruthFormalMemoryContractError.invalidRevision("not used")))
     }
 
-    func completeList(at index: Int, summary: String) {
+    func conflict(at index: Int) {
+        guard listCompletions.indices.contains(index) else { return }
+        listCompletions[index](.failure(DreamJourneyBackendClient.ClientError.backendError(
+            statusCode: 409, context: .init(code: "ownerTruthFormalMemoryConflict", detail: "changed")
+        )))
+    }
+
+    func completeList(at index: Int, summary: String, nextCursor: String? = nil) {
         guard listCompletions.indices.contains(index) else { return }
         let memoryID = String(format: "00000000-0000-0000-0000-%012d", index + 1)
         let versionID = String(format: "00000000-0000-0000-0001-%012d", index + 1)
@@ -47396,7 +47493,7 @@ private final class DeferredFormalMemoryReadClient: OwnerTruthFormalMemoryClient
                     "createdAt": "2026-09-14T00:00:00Z",
                 ],
             ]],
-            "nextCursor": NSNull(),
+            "nextCursor": nextCursor as Any? ?? NSNull(),
         ]
         do {
             listCompletions[index](.success(try OwnerTruthFormalMemoryPage(

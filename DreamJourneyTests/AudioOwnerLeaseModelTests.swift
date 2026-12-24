@@ -3972,6 +3972,37 @@ final class DialogProviderPCMDrainVerifierTests: XCTestCase {
 }
 
 final class EchoPartialAnswerTests: XCTestCase {
+    func testPersonalIndicatorUsesReturnedCitationsOnlyAndClearsBetweenTurns() throws {
+        var reads = 0
+        let model = EchoViewModel(archiveContextStatusProvider: {
+            reads += 1
+            return EchoArchiveContextStatus(totalItemCount: 5000, availableItemCount: 100)
+        })
+        model.prepareVoiceInteraction()
+        _ = model.beginVoiceInteraction()
+        XCTAssertEqual(reads, 0)
+        XCTAssertNil(model.archiveContextStatus.indicatorText)
+        let ref = ["source": "ownerTruthMemoryProjection", "refId": "m1", "kind": "memory"]
+        let answer = try XCTUnwrap(EchoAnswer(json: [
+            "schemaVersion": EchoAnswer.schemaVersion, "answerId": "a", "text": "A 大学。",
+            "provider": "deepseek", "citations": [ref, ref, ["source":"persona", "refId":"p", "kind":"style"]],
+            "memoryGrounding": ["schemaVersion": EchoMemoryGrounding.schemaVersion, "outcome":"grounded",
+                "handoff":"none", "reason":"partial", "selectedCount":3, "adoptedCount":1]
+        ]))
+        let evidence = EchoAnswerGroundingQAEvidence(answer: answer)
+        XCTAssertEqual(evidence.selectedCount, 3)
+        XCTAssertEqual(evidence.adoptedCount, 1)
+        XCTAssertEqual(evidence.citationCount, 1)
+        XCTAssertEqual(evidence.reason, "partial")
+        let status = EchoArchiveContextStatus.personal(count: answer.citationCount, mode: .sunlight)
+        XCTAssertEqual(status.availableItemCount, 1)
+        XCTAssertNotNil(status.indicatorText)
+        XCTAssertNil(EchoArchiveContextStatus.personal(count: 1, mode: .silent).indicatorText)
+        XCTAssertNil(EchoArchiveContextStatus.personal(count: 0, mode: .sunlight).indicatorText)
+        model.refreshArchiveContextStatus()
+        XCTAssertNil(model.archiveContextStatus.indicatorText)
+    }
+
     func testGroundedAnswerSurvivesLaterUnknownAndLegacyFallbackStaysIntact() throws {
         let partial = "寄给了帮你捡黑板擦的学生。职业未在记忆库中找到。"
         let ref = ["source": "ownerTruthMemoryProjection", "refId": "confirmed-1", "kind": "memory"]
@@ -3990,13 +4021,13 @@ final class EchoPartialAnswerTests: XCTestCase {
         XCTAssertEqual(answered.text, partial)
         XCTAssertEqual(answered.citations.count, 1)
         data["text"] = "我还没有从你已确认的记忆中找到这个答案。"
-        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        XCTAssertFalse(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
         data["text"] = partial
         data["contextVersion"] = "echo-context-v2"
-        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        XCTAssertFalse(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
         data["contextVersion"] = "echo-context-v4-owner"
         data["citations"] = []
-        XCTAssertTrue(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
+        XCTAssertFalse(try XCTUnwrap(EchoAnswer(json: data)).signalsMemoryGap)
         data["citations"] = [ref]
         data["memoryGrounding"] = [
             "schemaVersion": EchoMemoryGrounding.schemaVersion, "outcome": "gap", "handoff": "ownerInterview",
