@@ -4553,6 +4553,20 @@ struct EchoMemoryGrounding: Equatable {
     }
 }
 
+struct EchoFirstOutputClock {
+    private let start: TimeInterval
+    init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { start = now }
+
+    func elapsed(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int? {
+        let interval = now - start
+        guard interval.isFinite, (0...600).contains(interval) else { return nil }
+        return Int(interval * 1_000)
+    }
+}
+
+enum EchoPlaybackEndReason: String { case stopped, interrupted, failed, timeout, unknown }
+enum EchoVoiceLaunchKind: String { case cold, postSave, reentry }
+
 enum EchoContextSync: Equatable {
     case synced, unavailable, unknown
 
@@ -6914,6 +6928,17 @@ final class EchoDelayedReplyInboxAnswerReader {
 
 final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, PublicationVisitorAdmissionClient, PublicationVisitorInvitationListClient, PublicationVisitorReaderClient, PublicationManagementReaderClient, PublicationVersionAuditReaderClient, PublicationDraftWriterClient, PublicationGrantManagementClient, PublicationLifecycleClient, InAppMessageCenterClientPort {
     static let shared = DreamJourneyBackendClient()
+    @MainActor private var lastLiveSave: (lease: AccountLease, at: TimeInterval)?
+    @MainActor private var hasObservedLaunch = false
+
+    @MainActor func nextEchoLaunchKind(lease: AccountLease) -> EchoVoiceLaunchKind {
+        defer { hasObservedLaunch = true; lastLiveSave = nil }
+        if let save = lastLiveSave, save.lease == lease,
+           (0...60).contains(ProcessInfo.processInfo.systemUptime - save.at) {
+            return .postSave
+        }
+        return hasObservedLaunch ? .reentry : .cold
+    }
 
     struct BackendErrorContext: Equatable {
         // Keep exact wire codes separate from normalized, displayable error text.
@@ -9039,8 +9064,30 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         }
     }
 
+    func reportEchoVoiceLaunch(lease: AccountLease, kind: EchoVoiceLaunchKind,
+                               snapshot: EchoVoiceLaunchDiagnosticRecord) {
+        guard let reason = snapshot.terminalReason, (0...600_000).contains(snapshot.elapsedMilliseconds),
+              accountLeaseRuntime.validate(lease, at: .request).allowed else { return }
+        let outcome: String
+        switch reason {
+        case "listening": outcome = "listening"
+        case "cancelled", "pageLeft": outcome = "cancelled"
+        case "timeout", "voiceLaunchTimeout": outcome = "timeout"
+        default: outcome = "failed"
+        }
+        // Diagnostics stay local. Observing a launch must never refresh or clear the session.
+        requestJSON(path: "/echo/voice-launch-receipt", method: .post,
+                    payload: ["userId": lease.subjectId, "attemptId": snapshot.attemptID,
+                              "launchKind": kind.rawValue, "outcome": outcome,
+                              "elapsedMs": snapshot.elapsedMilliseconds],
+                    authPolicy: .userRequired, allowsRefresh: false, allowsRecoveryRefresh: false,
+                    mutatesAuthenticatedSessionForRecoveryPolicy: false, applicationLease: lease,
+                    featureDecision: freshRequestFeatureDecision(for: .echoTextInput)) { _ in }
+    }
+
     func reportEchoDelivery(lease: AccountLease, session: String, turn: String, answer: String?,
                             attempt: UUID? = nil, state: String, retry: Bool = true,
+                            firstOutputMs: Int? = nil, endReason: EchoPlaybackEndReason? = nil,
                             onContext: ((EchoContextSync) -> Void)? = nil,
                             completion: @escaping (Bool) -> Void = { _ in }) {
         guard accountLeaseRuntime.validate(lease, at: .request).allowed else {
@@ -9053,15 +9100,25 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         body["answerId"] = answer
         body["playbackAttemptId"] = attempt?.uuidString
         if state == "completed" { body["playedSegments"] = [0] }
+        var headers: [String: String] = [:]
+        if state == "displayed" || state == "started",
+           let firstOutputMs, (0...600_000).contains(firstOutputMs) {
+            headers["X-Echo-First-Output-Ms"] = String(firstOutputMs)
+        }
+        if state == "notStarted" || state == "interrupted" {
+            headers["X-Echo-End-Reason"] = endReason?.rawValue
+        }
         requestJSON(path: "/echo/answers/delivery", method: .post, payload: body,
                     authPolicy: .userRequired, applicationLease: lease,
-                    featureDecision: freshRequestFeatureDecision(for: .echoTextInput)) { result in
+                    featureDecision: freshRequestFeatureDecision(for: .echoTextInput),
+                    additionalHeaders: headers) { result in
             DispatchQueue.main.async {
                 let receipt = try? result.get()
                 let sync = EchoContextSync(receipt: receipt ?? [:], session: session, state: state)
                 if retry && (receipt == nil || sync == .unavailable) {
                     self.reportEchoDelivery(lease: lease, session: session, turn: turn, answer: answer,
                                             attempt: attempt, state: state, retry: false,
+                                            firstOutputMs: firstOutputMs, endReason: endReason,
                                             onContext: onContext, completion: completion)
                     return
                 }
@@ -18780,6 +18837,12 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
                 }
                 return commit
             } }
+            if !rejecting, case .success(let commit) = typed, commit.outcome == .created,
+               commit.appliedMemoryRevision > commit.baseMemoryRevision {
+                DispatchQueue.main.async {
+                    self.lastLiveSave = (lease, ProcessInfo.processInfo.systemUptime)
+                }
+            }
             completion(OwnerTruthMemoryChangeSetGroupReviewTransportOutcome.classify(
                 typed, exposure: tracker.exposure,
                 scope: OwnerTruthLiveConfirmationGate.isEnabled ? .liveTheme : .general

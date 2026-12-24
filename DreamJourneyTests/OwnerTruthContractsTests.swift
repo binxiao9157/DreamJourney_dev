@@ -244,6 +244,110 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testPhaseSixPlaybackTracksFirstOutputAndOneDistinctTerminal() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
+        OwnerTruthReviewReadyHTTPURLProtocol.install { _, loader in
+            let data = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies.last ?? nil
+            let receipt = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String:Any]
+            let response = ["state": receipt?["state"] as? String ?? ""]
+            loader.respond(statusCode: 200, body: try! JSONSerialization.data(withJSONObject: response))
+        }
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        let clock = EchoFirstOutputClock(now: 10)
+        XCTAssertEqual(clock.elapsed(at: 10.25), 250)
+        XCTAssertNil(clock.elapsed(at: 9))
+        XCTAssertNil(clock.elapsed(at: 611))
+        let cases: [(Bool, EchoPlaybackEndReason?, String)] = [
+            (false, .failed, "notStarted"), (false, .timeout, "notStarted"),
+            (true, .stopped, "interrupted"), (true, .interrupted, "interrupted"),
+            (true, nil, "completed")
+        ]
+        for (started, reason, final) in cases {
+            let delivery = EchoLiveTurnDelivery(lease: lease, session: "test", turn: UUID().uuidString,
+                answer: "id", text: "private answer", sealed: nil, citationCount: 0,
+                outputClock: EchoFirstOutputClock(), client: client)
+            let count = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count
+            var done = false
+            delivery.onContext = { _ in done = true }
+            if started { delivery.start(); delivery.start() }
+            delivery.finish(completed: reason == nil, reason: reason)
+            delivery.finish(completed: false, reason: .failed)
+            delivery.start()
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { done })
+            let requests = Array(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.dropFirst(count))
+            XCTAssertEqual(requests.count, started ? 2 : 1)
+            if started { XCTAssertNotNil(requests.first?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms")) }
+            XCTAssertNil(requests.last?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms"))
+            XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "X-Echo-End-Reason"), reason?.rawValue)
+            let data = try XCTUnwrap(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies.last ?? nil)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+            XCTAssertEqual(body["state"] as? String, final)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private answer"))
+        }
+    }
+
+    @MainActor
+    func testPhaseSixFirstDisplayTimingIsStableOnReceiptRetry() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
+        OwnerTruthReviewReadyHTTPURLProtocol.install { _, loader in
+            let body = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count == 1
+                ? #"{"state":"displayed","conversationContext":{"source":"serverUnavailable","productSessionId":"s"}}"#
+                : #"{"state":"displayed","conversationContext":{"source":"server","productSessionId":"s"}}"#
+            loader.respond(statusCode: 200, body: Data(body.utf8))
+        }
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        var done = false
+        client.reportEchoDelivery(lease: lease, session: "s", turn: "t", answer: "a",
+                                  state: "displayed", firstOutputMs: 81, completion: { done = $0 })
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { done })
+        XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.map {
+            $0.value(forHTTPHeaderField: "X-Echo-First-Output-Ms")
+        }, ["81", "81"])
+    }
+
+    @MainActor
+    func testPhaseSixLaunchReportsOnlyFinalStateAndNoDiagnostics() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
+        OwnerTruthReviewReadyHTTPURLProtocol.install { _, loader in
+            loader.respond(statusCode: 200, body: Data(#"{"received":true}"#.utf8))
+        }
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        var now = 1.0
+        var sent = 0
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease), .cold)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease), .reentry)
+        let attempt = EchoVoiceLaunchAttempt(ownerID: lease.subjectId, accountLease: lease,
+            initialCaptureID: nil, now: { now }, onTerminal: { snapshot in
+                sent += 1
+                client.reportEchoVoiceLaunch(lease: lease, kind: .postSave, snapshot: snapshot)
+            })
+        now += 0.25
+        XCTAssertTrue(attempt.finish("listening"))
+        attempt.cancelIfPending()
+        XCTAssertFalse(attempt.finish("timeout"))
+        XCTAssertEqual(sent, 1)
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) {
+            OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count == 1
+        })
+        XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.first?.url?.path, "/echo/voice-launch-receipt")
+        let data = try XCTUnwrap(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies.last ?? nil)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+        XCTAssertEqual(Set(body.keys), ["userId", "attemptId", "launchKind", "elapsedMs", "outcome"])
+        XCTAssertEqual(body["elapsedMs"] as? Int, 250)
+        XCTAssertEqual(body["outcome"] as? String, "listening")
+        XCTAssertEqual(body["launchKind"] as? String, "postSave")
+    }
+
+    @MainActor
     func testPhaseFiveTypedResumeDoesNotResubmitOrReplaceDraftAndCancelDropsLateAnswer() throws {
         installLiveReviewTestPolicy()
         let runtime = AccountLeaseRuntime.shared
@@ -315,6 +419,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(controller.redesignedPresentationForTesting.recordCount, 2)
         XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.map { $0.url?.path },
                        ["/echo/answers", "/echo/answers/status", "/echo/answers/delivery", "/echo/answers/delivery"])
+        XCTAssertNil(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.last?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms"))
         pending[0].respond(statusCode: 200, body: reply)
         _ = controller.submitEchoDraftForTesting("下一句")
         guard waitForOwnerTruthHTTPUI(timeout: 3, until: { pending.count == 2 }) else { XCTFail("未收到第二次提交"); return }
@@ -4811,7 +4916,8 @@ final class OwnerTruthContractsTests: XCTestCase {
         let auth = try makeOwnerTruthHTTPTestAuthSession(userID: owner)
         let runtime = AccountLeaseRuntime.shared
         let previousUser = UserManager.shared.currentUser
-        runtime.updateAuthorityEpoch("mic-native")
+        // The host may finish fetching the same policy after this fixture captures its lease.
+        runtime.updateAuthorityEpoch(RecoveryRuntimePolicyStore.shared.currentPolicy.authorityEpoch)
         runtime.publish(session: accountSession(subjectId: owner, vaultId: "mic-native-vault",
             generation: 1, generationID: UUID(), sessionID: auth.sessionId))
         UserManager.shared.setSyntheticCurrentUserForTesting(UserModel(id: owner, nickname: "Synthetic", phone: ""))
