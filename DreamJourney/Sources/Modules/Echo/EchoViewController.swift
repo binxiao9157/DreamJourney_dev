@@ -9,7 +9,8 @@ import Alamofire
 /// Product duration is separate from recorder/SDK connection lifetime.
 /// Pure monotonic state allows deadline/busy/late-callback tests without sleeping.
 struct EchoLiveSessionLimit {
-    enum Action: Equatable { case none, farewell, stalledClose, farewellTimeout }
+    enum Action: Equatable { case none, warning, farewell, stalledClose, farewellTimeout }
+    private var warned = false
     private(set) var startedAt: TimeInterval?
     private(set) var lastProgress: TimeInterval = 0
     private(set) var farewellAt: TimeInterval?
@@ -30,7 +31,11 @@ struct EchoLiveSessionLimit {
             if now - farewellAt >= farewellBudget { closed = true; return .farewellTimeout }
             return .none
         }
-        guard now - startedAt >= duration else { return .none }
+        guard now - startedAt >= duration else {
+            guard !warned, now - startedAt >= duration - 30 else { return .none }
+            warned = true
+            return .warning
+        }
         if busy {
             if now - max(lastProgress, startedAt + duration) >= stalledWait {
                 closed = true; return .stalledClose
@@ -635,6 +640,7 @@ private final class EchoLiveTurnDelivery {
     let answer: String
     let text: String
     let sealed: LiveSealedQuestion?
+    var onContext: ((EchoContextSync) -> Void)?
     private let attempt = UUID()
     private var started = false
     private var startAcknowledged: Bool?
@@ -651,10 +657,10 @@ private final class EchoLiveTurnDelivery {
         guard !started, terminal == nil else { return }
         started = true
         DreamJourneyBackendClient.shared.reportEchoDelivery(lease: lease, session: session, turn: turn,
-            answer: answer, attempt: attempt, state: "started") { [self] acknowledged in
+            answer: answer, attempt: attempt, state: "started", completion: { [self] acknowledged in
             startAcknowledged = acknowledged
             if let terminal { report(acknowledged ? terminal : "interrupted") }
-        }
+        })
     }
 
     func finish(completed: Bool) {
@@ -667,7 +673,7 @@ private final class EchoLiveTurnDelivery {
 
     private func report(_ state: String) {
         DreamJourneyBackendClient.shared.reportEchoDelivery(lease: lease, session: session, turn: turn,
-            answer: answer, attempt: attempt, state: state)
+            answer: answer, attempt: attempt, state: state, onContext: onContext)
     }
 }
 
@@ -6860,6 +6866,7 @@ final class EchoViewController: UIViewController {
     private let viewModel: EchoViewModel
     private let accountLeaseRuntime = AccountLeaseRuntime.shared
     private let digitalHumanSessionClient: DigitalHumanSessionClientPort
+    private let textAnswerClient: DreamJourneyBackendClient
     #if DEBUG
     private var skipAncillaryVoiceCloneFetchForTesting = false
     private var realtimeVoiceLaunchClientForTesting: DreamJourneyBackendClient?
@@ -6880,12 +6887,18 @@ final class EchoViewController: UIViewController {
     private var dialogEngineBindingHandle: DialogEngineBindingHandle?
     // A pending configuration belongs to one tap and its original deadline only.
     private var launchAudioInterrupted = false
+    private var voiceLaunchStatus = "正在连接语音"
+    private var launchingFromLive = false
     private var resumeInterruptedLaunch: (() -> Void)?
     private var activeVoiceLaunchAttempt: EchoVoiceLaunchAttempt? {
         didSet {
             if oldValue !== activeVoiceLaunchAttempt {
                 launchAudioInterrupted = false
                 resumeInterruptedLaunch = nil
+                if isViewLoaded, activeVoiceLaunchAttempt == nil {
+                    updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
+                    displayLiveInterruption()
+                }
             }
         }
     }
@@ -7004,6 +7017,8 @@ final class EchoViewController: UIViewController {
     private var observedProgress: OwnerTruthLiveRecoveryProgress?
     private var reviewStatusRead = DreamJourneyBackendClient.shared.liveReviewStatus
     private let finishTextButton = UIButton(type: .system)
+    private lazy var textActionHeight = finishTextButton.heightAnchor.constraint(equalToConstant: 0)
+    private lazy var memoryActionHeight = showMemoriesButton.heightAnchor.constraint(equalToConstant: 0)
     private var micCenterConstraint: NSLayoutConstraint?
     private var micTrailingConstraint: NSLayoutConstraint?
     private var presentationVisible = false
@@ -7033,7 +7048,7 @@ final class EchoViewController: UIViewController {
     private var lastOrganizationPresentation: EchoOrganizationPresentation?
     private let presentationPersistenceQueue = DispatchQueue(label: "echo.presentation.progress", qos: .utility)
     private weak var conversationSheet: UIViewController?
-    private weak var conversationSheetText: UITextView?
+    private weak var conversationSheetText: EchoTranscriptTextView?
 
     private let archiveContextStatusView: UIView = {
         let archiveContextStatusView = UIView()
@@ -7247,9 +7262,14 @@ final class EchoViewController: UIViewController {
     private var currentLiveMemoryPartialPublication = false
     private var currentLiveMemoryCoverageSummary = OwnerTruthInterviewCanonicalCoverageSummary.empty
     private var currentLiveMemoryCapturePresentationCoordinatorID: UUID?
-    private var transcriptEntries: [(text: String, isUser: Bool)] = []
+    private var transcriptEntries: [(text: String, isUser: Bool)] = [] {
+        didSet { if transcriptEntries.isEmpty { conversationSheetText?.resetTranscript() } }
+    }
     private var recentEchoConversation = EchoRecentConversationBuffer()
     private var typedRetry: (session: String, question: String, turn: String, statusOnly: Bool)?
+    private var waitingForTypedAnswer: Bool {
+        !isUserControlledLiveSessionOpen && typedRetry?.statusOnly == true && viewModel.turnPhase == .thinking
+    }
     private var retryLiveTurn: (() -> Void)? {
         didSet { if isViewLoaded { retryLiveButton.isHidden = retryLiveTurn == nil } }
     }
@@ -7274,9 +7294,9 @@ final class EchoViewController: UIViewController {
     private var pendingAIText: String? {
         didSet {
             if let text = pendingAIText, !text.isEmpty, isViewLoaded {
-                quoteLabel.text = text
-                refreshConversationSheet()
+                quoteLabel.displayPartial(text)
             }
+            refreshConversationSheet()
         }
     }
     private var digitalHumanReplyPrewarmWorkItem: DispatchWorkItem?
@@ -7349,7 +7369,7 @@ final class EchoViewController: UIViewController {
                 cancelLivePlaybackReceipt(reason: "liveTransportSuspended")
                 if let turn = recentEchoConversation.pendingLiveTurn { recentEchoConversation.endLiveTurn(turn) }
             }
-            if isViewLoaded { endSuspendedLiveButton.isHidden = !canEndSuspendedLive }
+            if isViewLoaded { displayLiveInterruption() }
         }
     }
     private var canEndSuspendedLive: Bool {
@@ -7368,13 +7388,44 @@ final class EchoViewController: UIViewController {
     }()
 
     @objc private func endSuspendedLive() {
-        guard canEndSuspendedLive, validateEchoAccountLease(at: .ui, reason: "endSuspendedLive") else { return }
+        guard validateEchoAccountLease(at: .ui, reason: "endSuspendedLive") else { return }
+        if canSwitchToText {
+            cancelStartingVoice()
+            composer.field.becomeFirstResponder()
+            return
+        }
+        guard canEndSuspendedLive || canInterruptPersonalSpeech else { return }
         stopVoiceCapture()
     }
 
+    private var canInterruptPersonalSpeech: Bool {
+        guard isUserControlledLiveSessionOpen, !isLiveVoiceTransportSuspended, !isSuspendedByAppLifecycle,
+              let receipt = pendingLivePlaybackReceipt, let delivery = receipt.delivery else { return false }
+        return receipt.state.didStart && receipt.state.route == .volcengineLocalTTS
+            && delivery.lease == echoAccountLease && delivery.session == liveProductSessionID
+            && digitalHumanConversation.currentTurnID == receipt.turnID
+    }
+
+    private var canSwitchToText: Bool {
+        !launchingFromLive && activeVoiceLaunchAttempt?.isActive == true
+            && activeVoiceLaunchAttempt?.sdkStartSubmitted == false && !isSuspendedByAppLifecycle
+            && isOwnerTruthInterviewNaturalInputProductPolicyPermitted && !shouldShowOwnerTruthInterviewNaturalInputEntry
+            && DigitalHumanContextStore.shared.current.isSelfAssistant
+    }
+
     private func displayLiveInterruption() {
+        let switches = canSwitchToText
+        let interrupts = canInterruptPersonalSpeech
+        endSuspendedLiveButton.isHidden = !canEndSuspendedLive && !interrupts && !switches
+        endSuspendedLiveButton.setTitle(switches ? "用文字" : "结束", for: .normal)
+        endSuspendedLiveButton.accessibilityLabel = switches ? "改用文字" : "结束本次实时对话"
+        if interrupts {
+            configureMicButton(systemName: "pause.fill", backgroundColor: DJDesignTokens.Color.accentDeep,
+                               isEnabled: true, accessibilityLabel: "打断这句")
+            renderVoiceStatus(text: "打断这句", isVisible: true, accessibilityIdentifier: "echoLiveInterruptSpeech")
+            return
+        }
         guard canEndSuspendedLive else { return }
-        endSuspendedLiveButton.isHidden = false
         micButton.accessibilityLabel = "重新连接语音"
         renderVoiceStatus(text: "语音已中断，点麦克风重连后请再说一次", isVisible: true,
                           accessibilityIdentifier: "echoLiveTransportInterrupted")
@@ -7384,7 +7435,13 @@ final class EchoViewController: UIViewController {
     /// rebuilt. It is cleared only when the user closes the Live session.
     private var liveProductSessionID: String?
     private var activeLiveAudioRouteLease: EchoLiveAudioRouteLease?
-    private var pendingLivePlaybackReceipt: EchoLivePlaybackReceipt?
+    private var pendingLivePlaybackReceipt: EchoLivePlaybackReceipt? {
+        didSet {
+            if isViewLoaded && (oldValue?.state.didStart != pendingLivePlaybackReceipt?.state.didStart) {
+                displayLiveInterruption()
+            }
+        }
+    }
     private var livePlaybackAcceptanceTimeoutWorkItem: DispatchWorkItem?
     private var livePlaybackTerminalWatchdogWorkItem: DispatchWorkItem?
     private var liveMemoryCaptureCoordinator: EchoLiveMemoryCaptureCoordinator?
@@ -7417,6 +7474,7 @@ final class EchoViewController: UIViewController {
     private var liveLimitPlaybackForTesting: ((String, @escaping () -> Void) -> Void)?
     private var isLiveFarewellActive: Bool { liveSessionLimit.farewellAt != nil && !liveSessionLimit.closed }
     private var liveUserInactivityWorkItem: DispatchWorkItem?
+    private var liveInactivityWarning: DispatchWorkItem?
     private var liveUserInactivityGeneration: UInt64 = 0
     private var showsVoiceSDKReadinessPreview = false
     private var backendRuntimeTokenApplied = false
@@ -7736,10 +7794,12 @@ final class EchoViewController: UIViewController {
 
     init(
         viewModel: EchoViewModel = EchoViewModel(),
-        digitalHumanSessionClient: DigitalHumanSessionClientPort = DreamJourneyBackendClient.shared
+        digitalHumanSessionClient: DigitalHumanSessionClientPort = DreamJourneyBackendClient.shared,
+        textAnswerClient: DreamJourneyBackendClient = .shared
     ) {
         self.viewModel = viewModel
         self.digitalHumanSessionClient = digitalHumanSessionClient
+        self.textAnswerClient = textAnswerClient
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -7891,7 +7951,9 @@ final class EchoViewController: UIViewController {
         super.viewDidLayoutSubviews()
         let safeBottom = Self.systemBottomSafeInset
         micButtonBottomConstraint?.constant = -max(WarmTabBarView.tabBarHeight + safeBottom + 40, keyboardOverlap + 12)
-        let orbHeight = min(300, max(60, conversationContent.bounds.height - 250))
+        let memoryHeight: CGFloat = showMemoriesButton.isHidden && publicationRefreshButton.isHidden ? 0 : 44
+        if memoryActionHeight.constant != memoryHeight { memoryActionHeight.constant = memoryHeight }
+        let orbHeight = min(300, max(24, conversationContent.bounds.height - 235 - memoryHeight))
         if abs((cloudOrbHeightConstraint?.constant ?? 0) - orbHeight) > 0.5 {
             cloudOrbHeightConstraint?.constant = orbHeight
         }
@@ -8078,7 +8140,7 @@ final class EchoViewController: UIViewController {
             cloudOrb.topAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.topAnchor),
             cloudOrb.centerXAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.centerXAnchor),
             cloudOrb.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.82), orbHeight,
-            cloudOrb.heightAnchor.constraint(greaterThanOrEqualToConstant: 60),
+            cloudOrb.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
             voiceStatusView.topAnchor.constraint(equalTo: cloudOrb.bottomAnchor, constant: 8),
             voiceStatusView.centerXAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.centerXAnchor),
             voiceStatusView.leadingAnchor.constraint(greaterThanOrEqualTo: conversationContent.contentLayoutGuide.leadingAnchor, constant: 24),
@@ -8089,7 +8151,8 @@ final class EchoViewController: UIViewController {
             voiceStatusLabel.trailingAnchor.constraint(equalTo: voiceStatusView.trailingAnchor, constant: -16),
             showMemoriesButton.topAnchor.constraint(equalTo: voiceStatusView.bottomAnchor, constant: 2),
             showMemoriesButton.centerXAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.centerXAnchor),
-            showMemoriesButton.heightAnchor.constraint(equalToConstant: 28),
+            memoryActionHeight,
+            showMemoriesButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             showMemoriesButton.widthAnchor.constraint(lessThanOrEqualTo: conversationContent.frameLayoutGuide.widthAnchor, constant: -104),
             publicationRefreshButton.centerYAnchor.constraint(equalTo: showMemoriesButton.centerYAnchor),
             publicationRefreshButton.trailingAnchor.constraint(equalTo: conversationContent.contentLayoutGuide.trailingAnchor, constant: -4),
@@ -8103,7 +8166,8 @@ final class EchoViewController: UIViewController {
             quoteLabel.trailingAnchor.constraint(equalTo: quoteBubble.trailingAnchor, constant: -16),
             expandReplyButton.topAnchor.constraint(equalTo: quoteLabel.bottomAnchor, constant: 4),
             expandReplyButton.trailingAnchor.constraint(equalTo: quoteBubble.trailingAnchor, constant: -16),
-            expandReplyButton.heightAnchor.constraint(equalToConstant: 32),
+            expandReplyButton.heightAnchor.constraint(equalToConstant: 44),
+            expandReplyButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             expandReplyButton.bottomAnchor.constraint(equalTo: quoteBubble.bottomAnchor, constant: -8),
             composer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             composer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
@@ -8111,7 +8175,8 @@ final class EchoViewController: UIViewController {
             composer.centerYAnchor.constraint(equalTo: micButton.centerYAnchor),
             finishTextButton.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -4),
             finishTextButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            finishTextButton.heightAnchor.constraint(equalToConstant: 30),
+            textActionHeight,
+            finishTextButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             micBottomConstraint,
             micButton.widthAnchor.constraint(equalToConstant: 56),
             micButton.heightAnchor.constraint(equalToConstant: 56),
@@ -8627,6 +8692,7 @@ final class EchoViewController: UIViewController {
 
     @objc private func echoAppDidEnterBackground() {
         retainedLiveMemoryRecoveryCoordinators.values.forEach { $0.suspend() }
+        if activeVoiceLaunchAttempt != nil { cancelStartingVoice() }
         suspendEchoForAppLifecycle(reason: "didEnterBackground")
         scheduleCloudDigitalHumanRuntimeReleaseForBackgroundIfNeeded()
     }
@@ -8669,10 +8735,6 @@ final class EchoViewController: UIViewController {
         invalidateDigitalHumanInteraction(reason: "appLifecycle:\(reason)")
         activeVoiceInteractionLifecycleToken = nil
         isSuspendedByAppLifecycle = true
-        if !isUserControlledLiveSessionOpen, let retry = typedRetry, retry.statusOnly,
-           retry.session == recentEchoConversation.productSessionID, composer.field.text?.isEmpty != false {
-            composer.field.text = retry.question
-        }
         if isUserControlledLiveSessionOpen {
             isLiveVoiceTransportSuspended = true
         }
@@ -8824,6 +8886,15 @@ final class EchoViewController: UIViewController {
         isStoppingVoiceCaptureForAppLifecycle = false
         DialogEngineManager.shared.delegate = self
 
+        if !isUserControlledLiveSessionOpen, isTypedEchoConversationOpen || typedRetry != nil {
+            resetEchoViewModelToIdle()
+            if let retry = typedRetry, retry.statusOnly, retry.session == recentEchoConversation.productSessionID,
+               isOwnerTruthInterviewNaturalInputProductPolicyPermitted {
+                beginEchoTextQuestion(retry.question, resuming: true)
+            }
+            return
+        }
+
         if shouldShowDigitalHumanLivePanel {
             setDialogEngineLocalTTSPlaybackEnabled(false)
             if digitalHumanRuntime == nil {
@@ -8869,6 +8940,7 @@ final class EchoViewController: UIViewController {
 
     private func resetToLifecyclePausedIdle() {
         resetEchoViewModelToIdle()
+        if isTypedEchoConversationOpen || typedRetry != nil { return }
         DispatchQueue.main.async { [weak self] in
             self?.renderVoiceStatus(
                 text: "已暂停，轻点话筒继续",
@@ -9892,19 +9964,19 @@ final class EchoViewController: UIViewController {
 
     private func appendTranscript(text: String, isUser: Bool) {
         transcriptEntries.append((text: text, isUser: isUser))
-        if !isUser { quoteLabel.beginReply() }
-        reloadTranscriptPreview()
+        if isUser {
+            if !isUserControlledLiveSessionOpen { quoteLabel.displayComplete(text) }
+            quoteLabel.beginReply()
+        } else {
+            quoteLabel.displayComplete(text)
+        }
         refreshConversationSheet()
     }
 
-    private func reloadTranscriptPreview() {
-        guard let latestEntry = transcriptEntries.last(where: { !$0.isUser }) else {
-            return
-        }
-        quoteLabel.text = latestEntry.text
-    }
-
     private func render(state: EchoInteractionState) {
+        if waitingForTypedAnswer {
+            switch state { case .starting, .listening: return; default: break }
+        }
         currentState = state
         defer { displayLiveInterruption() }
         switch state { case .speaking, .listening, .thinking: cloudOrb.speaking = true; default: cloudOrb.speaking = false }
@@ -9932,7 +10004,7 @@ final class EchoViewController: UIViewController {
                 renderLiveMemoryCaptureState(captureState)
             }
         case .starting:
-            renderVoiceStatus(text: "正在准备麦克风", isVisible: true)
+            renderVoiceStatus(text: voiceLaunchStatus, isVisible: true)
             configureMicButton(
                 systemName: "stop.fill",
                 backgroundColor: DJDesignTokens.Color.accentDeep,
@@ -9950,14 +10022,16 @@ final class EchoViewController: UIViewController {
             )
             setMicPulse(active: true)
         case .thinking:
-            renderVoiceStatus(text: "我在想一想", isVisible: true)
+            let typed = waitingForTypedAnswer
+            renderVoiceStatus(text: typed ? "正在回答，可先输入下一句" : "我在想一想", isVisible: true)
             configureMicButton(
-                systemName: "stop.fill",
+                systemName: typed ? "xmark" : "stop.fill",
                 backgroundColor: DJDesignTokens.Color.accentDeep,
                 isEnabled: true,
-                accessibilityLabel: "结束本次实时对话"
+                accessibilityLabel: typed ? "取消本次回答" : "结束本次实时对话"
             )
-            setMicPulse(active: true)
+            setMicPulse(active: !typed)
+            if typed { cloudOrb.speaking = false }
         case .waitingReply(let minutes):
             renderVoiceStatus(text: "先去窗边走走，约 \(minutes) 分钟后我再回信", isVisible: true)
             configureMicButton(
@@ -10290,8 +10364,7 @@ final class EchoViewController: UIViewController {
         viewModel.displayPersonalCitations(delivery.citationCount)
         delivery.start()
         // A visible subtitle is ephemeral until this attempt really finishes.
-        quoteLabel.beginReply()
-        quoteLabel.text = delivery.text
+        quoteLabel.displayComplete(delivery.text)
     }
 
     private func acknowledgeLivePlaybackStarted(route: EchoLiveAudioRoute) {
@@ -14301,7 +14374,10 @@ final class EchoViewController: UIViewController {
         let isVisible = isVisible || chatOnly
         let displayText: String?
         let identifier = accessibilityIdentifier
-        if chatOnly {
+        if chatOnly && ["echoLiveSilenceWarning", "echoLiveLimitWarning", "echoLiveQuestionTooLong",
+                        "echoLiveInterruptSpeech"].contains(identifier) {
+            displayText = "仅聊天，后续内容不保存\n" + (text ?? "")
+        } else if chatOnly {
             displayText = "仅聊天，后续内容不保存"
         } else if identifier.hasPrefix("echoLiveMemory"),
            let state = currentLiveMemoryCapturePresentationState,
@@ -14372,8 +14448,20 @@ final class EchoViewController: UIViewController {
     }
 
     @objc private func micTapped() {
+        if waitingForTypedAnswer {
+            cancelTypedAnswer()
+            finishTypedEchoInteractionState()
+            return
+        }
+        if canInterruptPersonalSpeech {
+            guard ownsCurrentDialogEngineBinding(), DialogEngineManager.shared.interruptAI() else {
+                renderVoiceStatus(text: "未能打断，请再试一次", isVisible: true)
+                return
+            }
+            return
+        }
         if activeVoiceLaunchAttempt?.isActive == true {
-            stopVoiceCapture(); return
+            cancelStartingVoice(); return
         }
         if isUserControlledLiveSessionOpen, isLiveVoiceTransportSuspended {
             cancelLiveUserInactivityTimeout()
@@ -14450,8 +14538,16 @@ final class EchoViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    private func beginEchoTextQuestion(_ rawQuestion: String) {
-        guard !isUserControlledLiveSessionOpen else { return }
+    private func cancelTypedAnswer() {
+        guard let retry = typedRetry, retry.statusOnly, retry.session == recentEchoConversation.productSessionID,
+              let lease = echoAccountLease else { return }
+        typedRetry = nil
+        textAnswerClient.reportEchoDelivery(lease: lease, session: retry.session,
+            turn: retry.turn, answer: nil, state: "cancelled")
+    }
+
+    private func beginEchoTextQuestion(_ rawQuestion: String, resuming: Bool = false) {
+        guard !isUserControlledLiveSessionOpen, activeVoiceLaunchAttempt?.isActive != true else { return }
         let question = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
         let excess = EchoRecentConversationBuffer.excessCharacters(in: question)
         guard excess == 0 else {
@@ -14469,7 +14565,7 @@ final class EchoViewController: UIViewController {
             return
         }
         guard readyForEchoInput(), viewModel.turnPhase != .thinking else { return }
-        if !isTypedEchoConversationOpen {
+        if !isTypedEchoConversationOpen && typedRetry == nil {
             transcriptEntries.removeAll(); quoteLabel.text = ""; quoteLabel.beginReply()
             refreshConversationSheet()
             recentEchoConversation.reset()
@@ -14500,14 +14596,16 @@ final class EchoViewController: UIViewController {
         submitEchoQuestion(
             question,
             source: "typed",
-            lifecycleToken: lifecycleToken
+            lifecycleToken: lifecycleToken,
+            resuming: resuming
         )
     }
 
     private func submitEchoQuestion(
         _ rawQuestion: String,
         source: String,
-        lifecycleToken: DigitalHumanLifecycleToken
+        lifecycleToken: DigitalHumanLifecycleToken,
+        resuming: Bool = false
     ) {
         cancelLiveUserInactivityTimeout()
         let question = rawQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14565,7 +14663,7 @@ final class EchoViewController: UIViewController {
         let retry = typedRetry.flatMap { $0.session == recentEchoConversation.productSessionID
             && $0.question == question ? $0 : nil }
         typedRetry = nil
-        if source == "typed" {
+        if source == "typed" && !resuming {
             composer.field.text = ""
             composer.field.resignFirstResponder()
         }
@@ -14639,8 +14737,11 @@ final class EchoViewController: UIViewController {
         let productSessionID = recentEchoConversation.productSessionID
         let clientTurnID = retry?.turn ?? UUID().uuidString
         let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
-        if personal { typedRetry = (productSessionID, question, clientTurnID, true) }
-        DreamJourneyBackendClient.shared.requestEchoAnswer(
+        if personal {
+            typedRetry = (productSessionID, question, clientTurnID, true)
+            updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
+        }
+        textAnswerClient.requestEchoAnswer(
             userId: expectedIdentity.userId,
             query: question,
             personaScope: expectedIdentity.personaScope,
@@ -14654,7 +14755,12 @@ final class EchoViewController: UIViewController {
             deliveryChannel: personal ? "text" : nil,
             retry: retry?.statusOnly == false,
             statusOnly: retry?.statusOnly == true,
-            ownerLease: personal ? accountLease : nil
+            ownerLease: personal ? accountLease : nil,
+            isCurrent: { [weak self] in
+                guard let self, !self.isSuspendedByAppLifecycle,
+                      self.typedRetry?.turn == clientTurnID else { return false }
+                return self.isCurrentDigitalHumanLifecycleToken(lifecycleToken, reason: "echoTextStatus")
+            }
         ) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self,
@@ -14702,8 +14808,9 @@ final class EchoViewController: UIViewController {
                         self.typedRetry = nil
                         self.appendTranscript(text: replyText, isUser: false)
                         self.viewModel.recordDeliveredReply(replyText, appendTranscript: false)
-                        DreamJourneyBackendClient.shared.reportEchoDelivery(lease: accountLease,
-                            session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed")
+                        self.textAnswerClient.reportEchoDelivery(lease: accountLease,
+                            session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed",
+                            onContext: self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken))
                     }
                     self.recentEchoConversation.appendAssistantTurn(replyText)
                     self.captureLiveAssistantTurn(replyText)
@@ -14748,6 +14855,19 @@ final class EchoViewController: UIViewController {
                     )
                 }
             }
+        }
+    }
+
+    private func contextReceiptHandler(_ lease: AccountLease, _ session: String, _ turn: String,
+                                       _ token: DigitalHumanLifecycleToken) -> (EchoContextSync) -> Void {
+        { [weak self] sync in
+            guard sync == .unavailable, let self, !self.isSuspendedByAppLifecycle,
+                  self.echoAccountLease == lease, self.digitalHumanConversation.currentTurnID == turn,
+                  (self.isUserControlledLiveSessionOpen ? self.liveProductSessionID : self.recentEchoConversation.productSessionID) == session,
+                  self.isCurrentDigitalHumanLifecycleToken(token, reason: "contextSync"),
+                  self.validateEchoAccountLease(at: .ui, expected: lease, reason: "contextSync") else { return }
+            self.renderVoiceStatus(text: "本轮对话同步失败，接着聊时请补充细节", isVisible: true,
+                                   accessibilityIdentifier: "echoContextSyncFailed")
         }
     }
 
@@ -14937,6 +15057,7 @@ final class EchoViewController: UIViewController {
                         let delivery = personal ? EchoLiveTurnDelivery(lease: accountLease,
                             session: productSessionID, turn: clientTurnID, answer: answer.answerId,
                             text: replyText, sealed: sealed, citationCount: answer.citationCount) : nil
+                        delivery?.onContext = self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken)
                         guard answer.shouldPlay else {
                             delivery?.finish(completed: false)
                             self.failLiveEchoAnswer(message: "已找回上次回答，未重复播放", lifecycleToken: lifecycleToken)
@@ -15692,9 +15813,12 @@ final class EchoViewController: UIViewController {
     private func updateOwnerTruthInterviewNaturalInputProductEntryVisibility() {
         let starting: Bool
         if case .starting = currentState { starting = true } else { starting = false }
-        let live = isUserControlledLiveSessionOpen || starting
+        let live = isUserControlledLiveSessionOpen || activeVoiceLaunchAttempt != nil || starting
         composer.isHidden = live
         composer.isUserInteractionEnabled = isOwnerTruthInterviewNaturalInputProductEntryVisible
+            || (waitingForTypedAnswer && isOwnerTruthInterviewNaturalInputProductPolicyPermitted
+                && !shouldShowOwnerTruthInterviewNaturalInputEntry)
+        composer.send.isEnabled = !waitingForTypedAnswer
         composer.alpha = composer.isUserInteractionEnabled ? 1 : 0.65
         if live { composer.field.resignFirstResponder() }
         ownerTruthInterviewNaturalInputProductEntryButton.isHidden = true
@@ -15703,6 +15827,7 @@ final class EchoViewController: UIViewController {
         micTrailingConstraint?.isActive = false
         if live { micCenterConstraint?.isActive = true } else { micTrailingConstraint?.isActive = true }
         finishTextButton.isHidden = live || !isTypedEchoConversationOpen
+        textActionHeight.constant = finishTextButton.isHidden ? 0 : 44
         if live { showMemoriesButton.isHidden = true; publicationRefreshButton.isHidden = true }
         view.setNeedsLayout()
     }
@@ -16163,6 +16288,7 @@ final class EchoViewController: UIViewController {
 
     private func finishTypedEchoConversation() {
         guard isTypedEchoConversationOpen else { return }
+        cancelTypedAnswer()
         typedRetry = nil
         ConversationMemoryManager.shared.endSession()
         pendingMemoryGapHandoff = nil
@@ -16224,6 +16350,9 @@ final class EchoViewController: UIViewController {
     private func applyLiveSessionLimitAction(_ action: EchoLiveSessionLimit.Action) {
         switch action {
         case .none: break
+        case .warning:
+            renderVoiceStatus(text: "本场对话还剩 30 秒，请准备收尾", isVisible: true,
+                              accessibilityIdentifier: "echoLiveLimitWarning")
         case .farewell:
             cancelLiveUserInactivityTimeout()
             let text = "我们已经聊了好一会儿，我有点累啦，也想把你刚才说的好好记下来。我们先休息一下，待会儿再聊。"
@@ -16270,6 +16399,17 @@ final class EchoViewController: UIViewController {
         let timerGeneration = liveUserInactivityGeneration
         let accountLease = echoAccountLease
         let lifecycleToken = activeVoiceInteractionLifecycleToken
+        let warning = DispatchWorkItem { [weak self] in
+            guard let self, self.liveUserInactivityGeneration == timerGeneration,
+                  self.isUserControlledLiveSessionOpen, !self.isLiveFarewellActive,
+                  self.echoAccountLease == accountLease, !self.isSuspendedByAppLifecycle,
+                  self.activeVoiceInteractionLifecycleToken == lifecycleToken,
+                  self.canEndSuspendedLive || self.viewModel.turnPhase == .listening else { return }
+            let message = self.canEndSuspendedLive ? "10 秒后结束，点麦克风重连" : "再静默 10 秒将结束，说话可继续"
+            self.renderVoiceStatus(text: message, isVisible: true, accessibilityIdentifier: "echoLiveSilenceWarning")
+        }
+        liveInactivityWarning = warning
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.liveUserInactivityTimeout - 10, execute: warning)
         let workItem = DispatchWorkItem { [weak self] in
             guard let self,
                   self.isUserControlledLiveSessionOpen,
@@ -16304,6 +16444,8 @@ final class EchoViewController: UIViewController {
 
     private func cancelLiveUserInactivityTimeout() {
         liveUserInactivityGeneration &+= 1
+        liveInactivityWarning?.cancel()
+        liveInactivityWarning = nil
         liveUserInactivityWorkItem?.cancel()
         liveUserInactivityWorkItem = nil
     }
@@ -16400,6 +16542,7 @@ final class EchoViewController: UIViewController {
         view.frame = CGRect(origin: .zero, size: size)
         render(state: live ? .listening : .idle)
         view.setNeedsLayout(); view.layoutIfNeeded()
+        view.layoutIfNeeded()
         let navigation = WarmTabBarView()
         navigation.updateSelection(1)
         navigation.frame = CGRect(x: 24, y: size.height - WarmTabBarView.tabBarHeight - 16,
@@ -16410,6 +16553,9 @@ final class EchoViewController: UIViewController {
     }
     var redesignedLayoutFramesForTesting: (reply: CGRect, mic: CGRect, orb: CGRect) {
         (quoteBubble.convert(quoteBubble.bounds, to: view).intersection(conversationContent.frame), micButton.frame, cloudOrb.convert(cloudOrb.bounds, to: view))
+    }
+    var transcriptActionForTesting: CGRect {
+        expandReplyButton.convert(expandReplyButton.bounds, to: view).intersection(conversationContent.frame)
     }
     var redesignedPresentationForTesting: (inputHidden: Bool, recordCount: Int, reply: String, hasVerifyButton: Bool) {
         (composer.isHidden, transcriptEntries.count, quoteLabel.text ?? "", ownerTruthInterviewNaturalInputProductEntryButton.superview != nil)
@@ -16433,7 +16579,7 @@ final class EchoViewController: UIViewController {
         let sheet = UIViewController()
         sheet.title = "本场对话"
         sheet.view.backgroundColor = DJDesignTokens.Color.background
-        let text = UITextView()
+        let text = EchoTranscriptTextView()
         text.isEditable = false; text.backgroundColor = .clear
         text.font = UIFontMetrics.default.scaledFont(for: DJDesignTokens.Font.body(17))
         text.adjustsFontForContentSizeCategory = true
@@ -16463,13 +16609,7 @@ final class EchoViewController: UIViewController {
     }
 
     private func refreshConversationSheet() {
-        guard let textView = conversationSheetText else { return }
-        var lines = transcriptEntries.map { ($0.isUser ? "我：\n" : "回响：\n") + $0.text }
-        if let pendingAIText, !pendingAIText.isEmpty,
-           transcriptEntries.last?.text != pendingAIText { lines.append("回响：\n" + pendingAIText) }
-        let offset = textView.contentOffset
-        textView.text = lines.isEmpty ? "本场还没有对话记录" : lines.joined(separator: "\n\n")
-        textView.setContentOffset(offset, animated: false)
+        conversationSheetText?.update(entries: transcriptEntries, partial: pendingAIText)
     }
     @objc private func closeConversationSheet() {
         conversationSheet?.dismiss(animated: true)
@@ -17029,6 +17169,23 @@ final class EchoViewController: UIViewController {
         }
     }
 
+    private func cancelStartingVoice() {
+        guard let attempt = activeVoiceLaunchAttempt else { return }
+        guard !launchingFromLive, !attempt.sdkStartSubmitted else { stopVoiceCapture(); return }
+        DialogEngineManager.shared.cancelPendingVoiceLaunch(id: attempt.id)
+        attempt.cancelIfPending()
+        activeVoiceLaunchAttempt = nil
+        let typedScene = attempt.initialCaptureID != nil && attempt.initialCaptureID == liveMemoryCaptureCoordinator?.id
+            ? recentEchoConversation : nil
+        isUserControlledLiveSessionOpen = false
+        if let typedScene { recentEchoConversation = typedScene }
+        if activeEchoAudioOwnerLease?.leaseId != attempt.initialAudioLeaseID {
+            releaseEchoAudioOwnerLease(reason: "voiceStartCancelled")
+        }
+        finishTypedEchoInteractionState()
+        render(state: .idle)
+    }
+
     private func startVoiceCapture() {
         guard readyForEchoInput(voicePreflight: true) else { return }
         guard let accountLease = echoAccountLease,
@@ -17052,7 +17209,14 @@ final class EchoViewController: UIViewController {
             scheduleTimeout: voiceLaunchScheduler,
             store: voiceLaunchDiagnosticStore
         )
+        launchingFromLive = isUserControlledLiveSessionOpen
+        voiceLaunchStatus = "正在请求麦克风权限"
         activeVoiceLaunchAttempt = launchAttempt
+        updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
+        configureMicButton(systemName: "xmark", backgroundColor: DJDesignTokens.Color.accentDeep,
+                           isEnabled: true, accessibilityLabel: "取消开启语音")
+        renderVoiceStatus(text: voiceLaunchStatus, isVisible: true)
+        displayLiveInterruption()
         launchAttempt.note(.permissionStart)
         currentLiveMemoryCapturePresentationState = nil
         currentLiveMemoryCoverageSummary = .empty
@@ -17100,6 +17264,7 @@ final class EchoViewController: UIViewController {
                     return
                 }
                 launchAttempt.note(.permissionEnd)
+                self.voiceLaunchStatus = "正在连接语音"
                 launchAttempt.beginBudget { [weak self, weak launchAttempt] in
                     DispatchQueue.main.async {
                         guard let self, let launchAttempt,
@@ -18188,6 +18353,8 @@ final class EchoViewController: UIViewController {
                     self.handleBlockedRealtimeVoice(reason: "audioInterruptionDenied", launchAttempt: launchAttempt)
                     return
                 }
+                self.voiceLaunchStatus = "正在连接语音"
+                self.renderVoiceStatus(text: self.voiceLaunchStatus, isVisible: true)
                 launchAttempt.note(.sdkConfigure)
                 #if DEBUG
                 let sdkConfigured = self.voiceSDKConfigureForTesting?(runtimeConfig)
@@ -18230,6 +18397,8 @@ final class EchoViewController: UIViewController {
                         return
                     }
                     self.applyEchoAudioRoutePolicy()
+                    self.voiceLaunchStatus = "正在开启麦克风"
+                    self.renderVoiceStatus(text: self.voiceLaunchStatus, isVisible: true)
                     guard self.prepareEchoCaptureAudioSession(reason: "configureVoiceRuntimeThenStart") else {
                         self.handleBlockedRealtimeVoice(reason: "audioSessionCoordinatorActivationFailed")
                         return
@@ -18262,6 +18431,7 @@ final class EchoViewController: UIViewController {
                         localPlayer: self.scopedActiveLiveAudioRoute == .volcengineLocalTTS,
                         enabled: self.usePersonalLiveRetrieval)
                     launchAttempt.note(.sdkStart)
+                    self.displayLiveInterruption()
                     #if DEBUG
                     if let voiceSDKStartForTesting = self.voiceSDKStartForTesting {
                         voiceSDKStartForTesting { [weak self, weak launchAttempt] in
@@ -18330,6 +18500,11 @@ final class EchoViewController: UIViewController {
                 )
             }
         }
+        if context.isSelfAssistant, reviewStatus?.indexState == .syncing,
+           presentedLiveMemoryAccountLease == accountLease {
+            voiceLaunchStatus = "正在同步记忆"
+        } else { voiceLaunchStatus = "正在连接语音" }
+        renderVoiceStatus(text: voiceLaunchStatus, isVisible: true)
         realtimeVoiceClient.fetchRealtimeVoiceConfig(
             userId: accountLease.subjectId,
             purpose: "echoLive",
@@ -18847,7 +19022,7 @@ extension EchoViewController: DialogEngineDelegate {
         receiveVoiceInput(text: text, isFinal: isFinal, sealed: nil)
     }
 
-    func onUnverifiedLiveQuestion() {
+    func onUnverifiedLiveQuestion(tooLong: Bool) {
         // This callback runs on the same main queue as the validated SDK event.
         guard isUserControlledLiveSessionOpen, !isLiveFarewellActive,
               DialogEngineManager.shared.isRetrievalFirstLive,
@@ -18861,8 +19036,9 @@ extension EchoViewController: DialogEngineDelegate {
         }
         liveLimitAwaitingReply = false
         armLiveUserInactivityTimeout(reason: "unverifiedLiveQuestion")
-        renderVoiceStatus(text: "刚才这句没核对清楚，请再说一次", isVisible: true,
-                          accessibilityIdentifier: "echoLiveQuestionUnverified")
+        renderVoiceStatus(text: tooLong ? "这段话有点长，请分段说" : "刚才这句没核对清楚，请再说一次",
+                          isVisible: true,
+                          accessibilityIdentifier: tooLong ? "echoLiveQuestionTooLong" : "echoLiveQuestionUnverified")
     }
 
     func onSealedLiveQuestion(_ question: LiveSealedQuestion) {
@@ -19506,6 +19682,10 @@ extension EchoViewController {
     }
 
     func fireLiveInactivityForTesting() { liveUserInactivityWorkItem?.perform() }
+    func fireLiveWarningForTesting() -> String? {
+        liveInactivityWarning?.perform()
+        return voiceStatusLabel.accessibilityIdentifier
+    }
     func cancelVoiceLaunchForTesting() { stopVoiceCapture() }
 
     var isVoiceIdleForTesting: Bool {
@@ -19623,6 +19803,7 @@ extension EchoViewController {
     }
 
     func enableOwnerTruthTextEntryForTesting() {
+        ownerTruthInterviewNaturalInputPolicyRefreshGeneration &+= 1
         isOwnerTruthInterviewNaturalInputProductPolicyPermitted = true
         updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
     }

@@ -4553,6 +4553,22 @@ struct EchoMemoryGrounding: Equatable {
     }
 }
 
+enum EchoContextSync: Equatable {
+    case synced, unavailable, unknown
+
+    init(receipt: [String: Any], session: String, state: String) {
+        guard state == "displayed" || state == "completed",
+              receipt["state"] as? String == state,
+              let summary = receipt["conversationContext"] as? [String: Any],
+              summary["productSessionId"] as? String == session else { self = .unknown; return }
+        switch summary["source"] as? String {
+        case "server": self = .synced
+        case "serverUnavailable": self = .unavailable
+        default: self = .unknown
+        }
+    }
+}
+
 struct EchoAnswer: Equatable {
     static let schemaVersion = "echo-answer-v1"
     var shouldPlay = true
@@ -8852,6 +8868,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         retry: Bool = false,
         statusOnly: Bool = false,
         ownerLease: AccountLease? = nil,
+        isCurrent: @escaping () -> Bool = { true },
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
         var payload: [String: Any] = [
@@ -8889,7 +8906,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             if retry { payload["retry"] = true }
         }
         guard let liveOwner else {
-            sendEchoAnswer(payload, lease: ownerLease, poll: statusOnly ? 1 : 0, completion: completion)
+            sendEchoAnswer(payload, lease: ownerLease, poll: statusOnly ? 1 : 0,
+                           isCurrent: isCurrent, completion: completion)
             return
         }
         guard liveOwner.lease.subjectId == userId, digitalHumanId == userId,
@@ -8984,6 +9002,9 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
             switch result {
             case .success(let object):
                 if tracked, object["status"] as? String == "processing" { checkStatus(); return }
+                if tracked, object["status"] as? String == "superseded" {
+                    completion(.failure(EchoTurnFailure.rejected)); return
+                }
                 if tracked, object["status"] as? String == "failed" {
                     completion(.failure(object["retryable"] as? Bool == true
                         ? EchoTurnFailure.retryable : EchoTurnFailure.rejected))
@@ -9018,27 +9039,34 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         }
     }
 
-    func reportEchoDelivery(lease: AccountLease, session: String, turn: String, answer: String,
+    func reportEchoDelivery(lease: AccountLease, session: String, turn: String, answer: String?,
                             attempt: UUID? = nil, state: String, retry: Bool = true,
+                            onContext: ((EchoContextSync) -> Void)? = nil,
                             completion: @escaping (Bool) -> Void = { _ in }) {
-        guard accountLeaseRuntime.validate(lease, at: .request).allowed else { completion(false); return }
+        guard accountLeaseRuntime.validate(lease, at: .request).allowed else {
+            onContext?(.unknown); completion(false); return
+        }
         var body: [String: Any] = [
             "userId": lease.subjectId, "productSessionId": session, "clientTurnId": turn,
-            "answerId": answer, "channel": attempt == nil ? "text" : "live", "state": state
+            "channel": attempt == nil ? "text" : "live", "state": state
         ]
+        body["answerId"] = answer
         body["playbackAttemptId"] = attempt?.uuidString
         if state == "completed" { body["playedSegments"] = [0] }
         requestJSON(path: "/echo/answers/delivery", method: .post, payload: body,
                     authPolicy: .userRequired, applicationLease: lease,
                     featureDecision: freshRequestFeatureDecision(for: .echoTextInput)) { result in
             DispatchQueue.main.async {
-                if case .success(let object) = result {
-                    let context = object["conversationContext"] as? [String: Any]
-                    completion(object["state"] as? String == state && context?["source"] as? String == "server")
-                } else if retry {
+                let receipt = try? result.get()
+                let sync = EchoContextSync(receipt: receipt ?? [:], session: session, state: state)
+                if retry && (receipt == nil || sync == .unavailable) {
                     self.reportEchoDelivery(lease: lease, session: session, turn: turn, answer: answer,
-                                            attempt: attempt, state: state, retry: false, completion: completion)
-                } else { completion(false) }
+                                            attempt: attempt, state: state, retry: false,
+                                            onContext: onContext, completion: completion)
+                    return
+                }
+                onContext?(sync)
+                completion(receipt?["state"] as? String == state)
             }
         }
     }

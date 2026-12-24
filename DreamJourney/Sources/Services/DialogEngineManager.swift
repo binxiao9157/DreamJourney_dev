@@ -1451,6 +1451,26 @@ struct LiveSealedQuestion: Equatable, Sendable {
     let ordinal: UInt64
     let text: String
     let requestID: UUID
+
+    // Only split a verified final. Keep one seal, one question and one capture.
+    static func segments(_ text: String) -> [String]? {
+        let count = text.unicodeScalars.count
+        guard count > 0, count <= 2_000 else { return nil }
+        var rest = text[...], parts: [String] = []
+        while rest.unicodeScalars.count > 512 {
+            var width = 0, boundary: String.Index?
+            for index in rest.indices {
+                width += rest[index].unicodeScalars.count
+                guard width <= 512 else { break }
+                if "。！？!?；;\n".contains(rest[index]) { boundary = rest.index(after: index) }
+            }
+            guard let boundary else { return nil }
+            parts.append(String(rest[..<boundary]))
+            rest = rest[boundary...]
+        }
+        parts.append(String(rest))
+        return parts
+    }
 }
 
 // The client's SayHello command creates its own SDK synthesis turn. It
@@ -1658,9 +1678,9 @@ struct LiveSealedQuestionGate {
         if kind == .asrEnded {
             window = nil
             lastTextConflictSource = w.textConflictSource
-            if let block = w.blocked { return reject(block, ordinal: lastOrdinal) }
             guard data.isEmpty || LiveContextQuestionIdentityPolicy.allIDsMatch(data, expected: w.question)
             else { return reject(.badIdentity, ordinal: lastOrdinal) }
+            if let block = w.blocked { return reject(block, ordinal: lastOrdinal) }
             guard let event = w.final else { return reject(.missingFinal, ordinal: lastOrdinal) }
             guard let seal = result.ownerSeal else { return reject(.missingSeal, ordinal: lastOrdinal) }
             guard seal.role == .owner, seal.sealing == .observeAndSeal,
@@ -1668,8 +1688,11 @@ struct LiveSealedQuestionGate {
                   seal.observationID == event.observationID, seal.text == event.text,
                   seal.finalityEvidence == .explicitFinal, seal.finality == .complete
             else { return reject(.badSeal, ordinal: lastOrdinal) }
+            guard let parts = LiveSealedQuestion.segments(event.text) else {
+                return reject(.invalidLength, ordinal: lastOrdinal)
+            }
             let request = LiveSealedQuestion(operation: operation, engine: engine, member: w.member,
-                                             ordinal: result.callbackOrdinal, text: event.text, requestID: UUID())
+                                             ordinal: result.callbackOrdinal, text: parts.joined(), requestID: UUID())
             current = request
             return request
         }
@@ -1700,7 +1723,6 @@ struct LiveSealedQuestionGate {
                     w.textConflictSource = .interimFinalMismatch
                 }
             }
-            if event.text.isEmpty || event.text.count > 512 { w.blocked = .invalidLength }
             w.final = event
         default: break
         }
@@ -3032,7 +3054,7 @@ protocol DialogEngineDelegate: AnyObject {
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample)
     func onASRResult(text: String, isFinal: Bool)
     func onSealedLiveQuestion(_ question: LiveSealedQuestion)
-    func onUnverifiedLiveQuestion()
+    func onUnverifiedLiveQuestion(tooLong: Bool)
     func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?)
     func onTTSStarted(text: String)
     func onTTSPlaybackStarted()
@@ -3049,7 +3071,7 @@ protocol DialogEngineDelegate: AnyObject {
 
 extension DialogEngineDelegate {
     func onSealedLiveQuestion(_ question: LiveSealedQuestion) {}
-    func onUnverifiedLiveQuestion() {}
+    func onUnverifiedLiveQuestion(tooLong: Bool) {}
     func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?) {}
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample) {}
     func onTTSPlaybackStarted() {}
@@ -3952,7 +3974,7 @@ protocol DialogEngineDelegate: AnyObject {
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample)
     func onASRResult(text: String, isFinal: Bool)
     func onSealedLiveQuestion(_ question: LiveSealedQuestion)
-    func onUnverifiedLiveQuestion()
+    func onUnverifiedLiveQuestion(tooLong: Bool)
     func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?)
     func onTTSStarted(text: String)
     func onTTSPlaybackStarted()
@@ -3969,7 +3991,7 @@ protocol DialogEngineDelegate: AnyObject {
 
 extension DialogEngineDelegate {
     func onSealedLiveQuestion(_ question: LiveSealedQuestion) {}
-    func onUnverifiedLiveQuestion() {}
+    func onUnverifiedLiveQuestion(tooLong: Bool) {}
     func onLiveContextASR(text: String, isFinal: Bool, questionID: String?, engineGeneration: UUID, operationID: UUID, turnSequence: Int?) {}
     func onOrbAudioLevel(_ sample: DialogOrbAudioSample) {}
     func onTTSPlaybackStarted() {}
@@ -7550,7 +7572,7 @@ extension DialogEngineManager {
                     PrivacySafeDiagnostics.log(subsystem: "DialogEngine", event: "liveQuestionUnverified",
                                                states: states)
                     deliverProviderCallback(callbackContext) { _, delegate in
-                        delegate.onUnverifiedLiveQuestion()
+                        delegate.onUnverifiedLiveQuestion(tooLong: block == .invalidLength)
                     }
                 }
             }

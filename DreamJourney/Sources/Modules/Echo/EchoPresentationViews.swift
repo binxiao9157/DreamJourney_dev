@@ -171,12 +171,67 @@ final class EchoReplyTextView: UITextView, UITextViewDelegate {
         }
     }
     func beginReply() { followsTail = true }
+    func displayComplete(_ value: String) {
+        guard value != text else { return }
+        followsTail = false
+        text = value
+        setContentOffset(CGPoint(x: 0, y: -adjustedContentInset.top), animated: false)
+    }
+    func displayPartial(_ value: String) {
+        guard value != text else { return }
+        let offset = contentOffset
+        text = value
+        if !followsTail { setContentOffset(offset, animated: false) }
+    }
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { followsTail = false }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate { updateFollow() }
     }
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { updateFollow() }
     private func updateFollow() { followsTail = contentOffset.y + bounds.height >= contentSize.height - 4 }
+}
+
+/// Transcript entries are append-only for the lifetime of a conversation.
+final class EchoTranscriptTextView: UITextView {
+    private var committedCount = 0
+    private(set) var committedLength = 0
+    private var lastPending: String?
+
+    func resetTranscript() {
+        committedCount = 0
+        committedLength = 0
+        lastPending = nil
+        text = ""
+    }
+
+    func update(entries: [(text: String, isUser: Bool)], partial: String?) {
+        let pending = entries.last?.isUser == false && entries.last?.text == partial ? nil : partial
+        guard committedCount != entries.count || pending != lastPending || textStorage.length == 0 else { return }
+        let offset = contentOffset
+        let follow = textStorage.length > 0 && !isDragging && !isDecelerating
+            && offset.y + bounds.height >= contentSize.height + adjustedContentInset.bottom - 4
+        var suffix = ""
+        for entry in entries.dropFirst(committedCount) {
+            if committedCount > 0 { suffix += "\n\n" }
+            suffix += (entry.isUser ? "我：\n" : "回响：\n") + entry.text
+            committedCount += 1
+        }
+        let start = committedLength
+        committedLength += suffix.utf16.count
+        lastPending = pending
+        if let pending, !pending.isEmpty {
+            suffix += (committedCount > 0 ? "\n\n" : "") + "回响：\n" + pending
+        } else if committedCount == 0 { suffix = "本场还没有对话记录" }
+        let replacement = NSAttributedString(string: suffix, attributes: [
+            .font: font ?? UIFont.preferredFont(forTextStyle: .body),
+            .foregroundColor: textColor ?? UIColor.label
+        ])
+        textStorage.replaceCharacters(in: NSRange(location: start, length: textStorage.length - start),
+                                      with: replacement)
+        if follow, textStorage.length > 0 {
+            scrollRangeToVisible(NSRange(location: textStorage.length - 1, length: 1))
+        } else if contentOffset != offset { setContentOffset(offset, animated: false) }
+    }
 }
 
 final class EchoComposerView: UIView, UITextFieldDelegate {
@@ -211,7 +266,7 @@ final class EchoComposerView: UIView, UITextFieldDelegate {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     @objc private func submit() {
-        guard !isHidden, isUserInteractionEnabled, let text = field.text,
+        guard !isHidden, isUserInteractionEnabled, send.isEnabled, let text = field.text,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         onSend?(text)
     }
