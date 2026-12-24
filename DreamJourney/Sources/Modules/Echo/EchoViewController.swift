@@ -668,9 +668,11 @@ final class EchoLiveTurnDelivery {
     func start() {
         guard !started, terminal == nil else { return }
         started = true
+        let now = ProcessInfo.processInfo.systemUptime
         client.reportEchoDelivery(lease: lease, session: session, turn: turn,
             answer: answer, attempt: attempt, state: "started",
-            firstOutputMs: outputClock?.elapsed(), completion: { [self] acknowledged in
+            firstOutputMs: outputClock?.elapsed(at: now),
+            speechEndToPlaybackMs: outputClock?.speechEndElapsed(at: now), completion: { [self] acknowledged in
             startAcknowledged = acknowledged
             if let terminal { report(acknowledged ? terminal : "interrupted") }
         })
@@ -751,6 +753,21 @@ struct EchoRecentConversationBuffer: Equatable {
     private(set) var turns: [EchoConversationTurn] = []
     private(set) var productSessionID = UUID().uuidString
     private(set) var pendingLiveTurn: String?
+    struct TurnOrder: Equatable {
+        let id: String
+        let sequence: Int
+        let previousID: String?
+    }
+    private var latest: TurnOrder?
+
+    // Shared by text and Live. A status lookup or manual retry is not a new utterance.
+    mutating func order(for id: String) -> TurnOrder {
+        if let latest, latest.id == id { return latest }
+        let order = TurnOrder(id: id, sequence: (latest?.sequence ?? 0) + 1, previousID: latest?.id)
+        latest = order
+        return order
+    }
+
     mutating func beginLiveTurn(_ id: String, replacing: Bool = true) -> String? {
         defer { pendingLiveTurn = id }
         return replacing && pendingLiveTurn != id ? pendingLiveTurn : nil
@@ -770,6 +787,7 @@ struct EchoRecentConversationBuffer: Equatable {
     }
 
     mutating func reset(productSessionID: String = UUID().uuidString) {
+        if self.productSessionID != productSessionID { latest = nil }
         pendingLiveTurn = nil
         turns.removeAll(keepingCapacity: true)
         self.productSessionID = productSessionID
@@ -1956,7 +1974,7 @@ final class EchoLiveMemoryCaptureCoordinator {
     private var sameSessionStatusSubscriptionToken: UUID?
     private var queuedTurns: [Turn] = []
     private var inFlightTurn: Turn?
-    private var unsavedTurns: [(OwnerTruthInterviewNaturalInputMessageRole, String)] = []
+    private var unsavedTurns: [(OwnerTruthInterviewNaturalInputMessageRole, String, UUID?)] = []
     private var localWriteInFlight = false
     private var localWriteFailed = false
     private(set) var isChatOnly = false
@@ -2401,7 +2419,7 @@ final class EchoLiveMemoryCaptureCoordinator {
         persistFollowUpThenBeginObservation(reviewBatchID: reviewBatchID)
     }
 
-    func appendOwnerTurn(_ text: String, explicitSubmission: Bool = false) {
+    func appendOwnerTurn(_ text: String, explicitSubmission: Bool = false, messageID: UUID? = nil) {
         guard acceptsTurns, let normalized = normalizedTurn(text) else { return }
         let now = Date()
         if !explicitSubmission, normalized == lastOwnerText,
@@ -2412,8 +2430,8 @@ final class EchoLiveMemoryCaptureCoordinator {
         lastOwnerText = normalized
         lastOwnerTurnAt = now
         capturedOwnerTurnCount += 1
-        turnSegments(normalized).forEach {
-            persistAndEnqueue(role: .owner, text: $0)
+        for (index, segment) in turnSegments(normalized).enumerated() {
+            persistAndEnqueue(role: .owner, text: segment, messageID: index == 0 ? messageID : nil)
         }
     }
 
@@ -2824,10 +2842,11 @@ final class EchoLiveMemoryCaptureCoordinator {
 
     private func persistAndEnqueue(
         role: OwnerTruthInterviewNaturalInputMessageRole,
-        text: String
+        text: String,
+        messageID: UUID? = nil
     ) {
         guard !isChatOnly else { return }
-        unsavedTurns.append((role, text))
+        unsavedTurns.append((role, text, messageID))
         persistNextTurn()
     }
 
@@ -2848,7 +2867,7 @@ final class EchoLiveMemoryCaptureCoordinator {
     }
 
     private func persistNextTurn() {
-        guard !localWriteFailed, !localWriteInFlight, let (role, text) = unsavedTurns.first,
+        guard !localWriteFailed, !localWriteInFlight, let (role, text, messageID) = unsavedTurns.first,
               accountLeaseRuntime.validate(accountLease, at: .commit).allowed else { return }
         localWriteInFlight = true
         beginPersistence()
@@ -2861,7 +2880,8 @@ final class EchoLiveMemoryCaptureCoordinator {
                     role: role,
                     text: text,
                     for: accountLease,
-                    productSessionID: productSessionID
+                    productSessionID: productSessionID,
+                    messageID: messageID
                 )
             }
             DispatchQueue.main.async {
@@ -7281,9 +7301,10 @@ final class EchoViewController: UIViewController {
         didSet { if transcriptEntries.isEmpty { conversationSheetText?.resetTranscript() } }
     }
     private var recentEchoConversation = EchoRecentConversationBuffer()
-    private var typedRetry: (session: String, question: String, turn: String, statusOnly: Bool)?
+    private var typedRetry: (session: String, question: String, turn: String,
+                             reason: DreamJourneyBackendClient.EchoTurnFailure, launch: EchoVoiceLaunchKind)?
     private var waitingForTypedAnswer: Bool {
-        !isUserControlledLiveSessionOpen && typedRetry?.statusOnly == true && viewModel.turnPhase == .thinking
+        !isUserControlledLiveSessionOpen && typedRetry?.reason == .unknown && viewModel.turnPhase == .thinking
     }
     private var retryLiveTurn: (() -> Void)? {
         didSet { if isViewLoaded { retryLiveButton.isHidden = retryLiveTurn == nil } }
@@ -8903,7 +8924,7 @@ final class EchoViewController: UIViewController {
 
         if !isUserControlledLiveSessionOpen, isTypedEchoConversationOpen || typedRetry != nil {
             resetEchoViewModelToIdle()
-            if let retry = typedRetry, retry.statusOnly, retry.session == recentEchoConversation.productSessionID,
+            if let retry = typedRetry, retry.reason == .unknown, retry.session == recentEchoConversation.productSessionID,
                isOwnerTruthInterviewNaturalInputProductPolicyPermitted {
                 beginEchoTextQuestion(retry.question, resuming: true)
             }
@@ -14561,7 +14582,7 @@ final class EchoViewController: UIViewController {
     }
 
     private func cancelTypedAnswer() {
-        guard let retry = typedRetry, retry.statusOnly, retry.session == recentEchoConversation.productSessionID,
+        guard let retry = typedRetry, retry.reason == .unknown, retry.session == recentEchoConversation.productSessionID,
               let lease = echoAccountLease else { return }
         typedRetry = nil
         textAnswerClient.reportEchoDelivery(lease: lease, session: retry.session,
@@ -14686,13 +14707,17 @@ final class EchoViewController: UIViewController {
         let retry = typedRetry.flatMap { $0.session == recentEchoConversation.productSessionID
             && $0.question == question ? $0 : nil }
         typedRetry = nil
+        let clientTurnID = retry?.turn ?? UUID().uuidString
+        let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
+        let order = personal ? recentEchoConversation.order(for: clientTurnID) : nil
         if source == "typed" && !resuming {
             composer.field.text = ""
             composer.field.resignFirstResponder()
         }
         if source == "typed", routeDecision.route == .ownerPrivate, retry == nil {
             beginLiveMemoryCaptureIfNeeded(accountLease: accountLease)
-            liveMemoryCaptureCoordinator?.appendOwnerTurn(question, explicitSubmission: true)
+            liveMemoryCaptureCoordinator?.appendOwnerTurn(question, explicitSubmission: true,
+                                                          messageID: UUID(uuidString: clientTurnID))
             updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
         }
 
@@ -14758,10 +14783,9 @@ final class EchoViewController: UIViewController {
         )
         let recentTurns = retry == nil ? recentEchoConversation.startUserTurn(question) : []
         let productSessionID = recentEchoConversation.productSessionID
-        let clientTurnID = retry?.turn ?? UUID().uuidString
-        let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
-        if personal {
-            typedRetry = (productSessionID, question, clientTurnID, true)
+        let launch = personal ? (retry?.launch ?? textAnswerClient.nextEchoLaunchKind(lease: accountLease, text: true)) : nil
+        if let launch {
+            typedRetry = (productSessionID, question, clientTurnID, .unknown, launch)
             updateOwnerTruthInterviewNaturalInputProductEntryVisibility()
         }
         textAnswerClient.requestEchoAnswer(
@@ -14775,9 +14799,12 @@ final class EchoViewController: UIViewController {
             recentTurns: recentTurns,
             productSessionID: productSessionID,
             clientTurnID: clientTurnID,
+            clientTurnSequence: order?.sequence,
+            previousTurnID: order?.previousID,
             deliveryChannel: personal ? "text" : nil,
-            retry: retry?.statusOnly == false,
-            statusOnly: retry?.statusOnly == true,
+            textLaunchKind: launch,
+            retry: retry?.reason == .retryable,
+            statusOnly: retry?.reason == .unknown,
             ownerLease: personal ? accountLease : nil,
             isCurrent: { [weak self] in
                 guard let self, !self.isSuspendedByAppLifecycle,
@@ -14833,7 +14860,7 @@ final class EchoViewController: UIViewController {
                         self.viewModel.recordDeliveredReply(replyText, appendTranscript: false)
                         self.textAnswerClient.reportEchoDelivery(lease: accountLease,
                             session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed",
-                            firstOutputMs: retry?.statusOnly == true ? nil : outputClock?.elapsed(),
+                            firstOutputMs: retry?.reason == .unknown ? nil : outputClock?.elapsed(),
                             onContext: self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken))
                     }
                     self.recentEchoConversation.appendAssistantTurn(replyText)
@@ -14859,17 +14886,18 @@ final class EchoViewController: UIViewController {
                     )
                 case .failure(let error):
                     self.typedRetry = nil
-                    if personal, let failure = error as? DreamJourneyBackendClient.EchoTurnFailure,
+                    if let launch, let failure = error as? DreamJourneyBackendClient.EchoTurnFailure,
                        failure != .rejected {
-                        self.typedRetry = (productSessionID, question, clientTurnID, failure == .unknown)
+                        self.typedRetry = (productSessionID, question, clientTurnID, failure, launch)
                     }
                     if self.composer.field.text?.isEmpty != false { self.composer.field.text = rawQuestion }
                     self.activeVoiceInteractionLifecycleToken = nil
                     let message: String
-                    switch self.typedRetry?.statusOnly {
-                    case true: message = "回答状态待确认，再次发送可查询结果"
-                    case false: message = "问题已记录，回答失败，可重试"
-                    case nil: message = "本次未能收到回答，请检查后再试"
+                    switch self.typedRetry?.reason {
+                    case .unknown: message = "回答状态待确认，再次发送可查询结果"
+                    case .missing: message = "暂未确认送达，可重试原问题"
+                    case .retryable: message = "问题已记录，回答失败，可重试"
+                    case .rejected, nil: message = "本次未能收到回答，请检查后再试"
                     }
                     self.viewModel.fail(message)
                     self.renderVoiceStatus(
@@ -14973,11 +15001,12 @@ final class EchoViewController: UIViewController {
     /// returns before this method from `onASRResult`.
     private func requestLiveEchoAnswer(
         question: String, sealed: LiveSealedQuestion? = nil,
+        capturedID: UUID? = nil,
         outputClock: EchoFirstOutputClock? = nil,
         turnID: String,
         lifecycleToken: DigitalHumanLifecycleToken,
         accountLease: AccountLease,
-        retry: (id: String, replaces: String?, statusOnly: Bool)? = nil
+        retry: (id: String, replaces: String?, reason: DreamJourneyBackendClient.EchoTurnFailure)? = nil
     ) {
         let context = DigitalHumanContextStore.shared.current
         pendingMemoryGapHandoff = nil
@@ -15007,7 +15036,8 @@ final class EchoViewController: UIViewController {
             let recentTurns = sealed == nil && retry == nil ? recentEchoConversation.startUserTurn(question) : []
             let personal = routeDecision.route == .ownerPrivate && context.isSelfAssistant
             let productSessionID = liveProductSessionID ?? recentEchoConversation.productSessionID
-            let clientTurnID = retry?.id ?? sealed?.requestID.uuidString ?? UUID().uuidString
+            let clientTurnID = retry?.id ?? (sealed?.requestID ?? capturedID ?? UUID()).uuidString
+            let order = personal ? recentEchoConversation.order(for: clientTurnID) : nil
             let previous = personal ? recentEchoConversation.beginLiveTurn(clientTurnID, replacing: retry == nil) : nil
             let replaces = retry?.replaces ?? previous
             let liveOwner = sealed.map { question in
@@ -15032,11 +15062,13 @@ final class EchoViewController: UIViewController {
                 recentTurns: recentTurns,
                 productSessionID: productSessionID,
                 clientTurnID: clientTurnID,
+                clientTurnSequence: order?.sequence,
+                previousTurnID: order?.previousID,
                 liveOwner: liveOwner,
                 deliveryChannel: personal ? "live" : nil,
                 replacesTurnID: replaces,
-                retry: retry?.statusOnly == false,
-                statusOnly: retry?.statusOnly == true,
+                retry: retry?.reason == .retryable,
+                statusOnly: retry?.reason == .unknown,
                 ownerLease: personal ? accountLease : nil
             ) { [weak self] result in
                 DispatchQueue.main.async {
@@ -15130,7 +15162,7 @@ final class EchoViewController: UIViewController {
                                 self.liveLimitAwaitingReply = true
                                 self.requestLiveEchoAnswer(question: question, sealed: sealed, turnID: turnID,
                                     lifecycleToken: lifecycleToken, accountLease: accountLease,
-                                    retry: (clientTurnID, replaces, failure == .unknown))
+                                    retry: (clientTurnID, replaces, failure))
                             }
                         }
                         if sealed != nil {
@@ -16291,9 +16323,9 @@ final class EchoViewController: UIViewController {
         return DreamJourneyBackendClient.shared
     }
 
-    private func captureLiveOwnerTurn(_ text: String) {
+    private func captureLiveOwnerTurn(_ text: String, messageID: UUID) {
         guard DigitalHumanContextStore.shared.current.isSelfAssistant else { return }
-        liveMemoryCaptureCoordinator?.appendOwnerTurn(text)
+        liveMemoryCaptureCoordinator?.appendOwnerTurn(text, messageID: messageID)
     }
 
     private func captureLiveAssistantTurn(_ text: String) {
@@ -19093,8 +19125,8 @@ extension EchoViewController: DialogEngineDelegate {
     }
 
     private func receiveVoiceInput(text: String, isFinal: Bool, sealed: LiveSealedQuestion?) {
-        // Final ASR is the earliest reliable end-of-utterance marker, not the last audio sample.
-        let outputClock = isFinal ? EchoFirstOutputClock() : nil
+        // ASR final and a question-bound speech endpoint are distinct observations.
+        let outputClock = isFinal ? EchoFirstOutputClock(speechEndedAt: sealed?.speechEndedAt) : nil
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   self.validateEchoAccountLease(at: .ui, reason: "asrFinal"),
@@ -19150,8 +19182,9 @@ extension EchoViewController: DialogEngineDelegate {
             // complete a valid ASR turn while that UI state rejects a second
             // turn, but the complete Live conversation must still enter the
             // V4 interview and pending-memory pipeline.
+            let capturedID = sealed?.requestID ?? UUID()
             if sealed == nil && DialogEngineManager.shared.answerAuthority != .provider {
-                self.captureLiveOwnerTurn(text)
+                self.captureLiveOwnerTurn(text, messageID: capturedID)
             }
             if !DialogLiveAnswerDispatchPolicy.shouldRequestBackendAnswer(
                 isUserControlledLiveSessionOpen: self.isUserControlledLiveSessionOpen,
@@ -19201,7 +19234,7 @@ extension EchoViewController: DialogEngineDelegate {
                 self.beginDelayedReplyWait()
             } else {
                 self.requestLiveEchoAnswer(
-                    question: text, sealed: sealed,
+                    question: text, sealed: sealed, capturedID: capturedID,
                     outputClock: outputClock,
                     turnID: turnID,
                     lifecycleToken: lifecycleToken,

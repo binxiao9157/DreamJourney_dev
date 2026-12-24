@@ -16356,6 +16356,18 @@ enum NativeLiveCanonicalTranscriptSealing: String, Codable, Equatable, Sendable 
 }
 
 struct NativeLiveCanonicalTranscriptEvent: Equatable, Sendable {
+    // Sealing and durable capture can run in either order. The engine UUID scopes
+    // the provider question to this session; never put the provider ID on the wire.
+    static func ownerMessageID(for canonicalTurnID: String) -> UUID? {
+        let parts = canonicalTurnID.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, UUID(uuidString: String(parts[0])) != nil,
+              parts[1] == "owner", !parts[2].isEmpty else { return nil }
+        var bytes = Array(SHA256.hash(data: Data(canonicalTurnID.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0f) | 0x80
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+
     let canonicalTurnID: String
     let role: OwnerTruthInterviewNaturalInputMessageRole
     let text: String
@@ -17097,7 +17109,8 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
         role: OwnerTruthInterviewNaturalInputMessageRole,
         text: String,
         for accountLease: AccountLease,
-        productSessionID: String
+        productSessionID: String,
+        messageID: UUID? = nil
     ) throws -> OwnerTruthInterviewLiveTurnOutboxSnapshot {
         try withLock {
             let normalizedProductSessionID = try Self.normalizedProductSessionID(productSessionID)
@@ -17112,7 +17125,7 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             }
             let delivery = try OwnerTruthInterviewLiveTurnDelivery(
                 commandID: identifierFactory().uuidString.lowercased(),
-                messageID: OwnerTruthRecordID(rawValue: identifierFactory()),
+                messageID: OwnerTruthRecordID(rawValue: messageID ?? identifierFactory()),
                 clientSequenceNumber: envelope.lastClientSequenceNumber + 1,
                 role: role,
                 text: text,
@@ -18295,9 +18308,11 @@ final class OwnerTruthInterviewLiveTurnOutboxStore {
             guard canonicalTurns[index].isSealed
                     ?? (canonicalTurns[index].finality == .complete) else { break }
             guard Self.isTrustedStoredFinal(canonicalTurns[index]) else { break }
+            let ownerID = member.role == .owner
+                ? NativeLiveCanonicalTranscriptEvent.ownerMessageID(for: member.canonicalTurnID) : nil
             let delivery = try OwnerTruthInterviewLiveTurnDelivery(
                 commandID: identifierFactory().uuidString.lowercased(),
-                messageID: OwnerTruthRecordID(rawValue: identifierFactory()),
+                messageID: OwnerTruthRecordID(rawValue: ownerID ?? identifierFactory()),
                 clientSequenceNumber: envelope.lastClientSequenceNumber + 1,
                 role: canonicalTurns[index].role,
                 text: canonicalTurns[index].text,

@@ -1451,6 +1451,7 @@ struct LiveSealedQuestion: Equatable, Sendable {
     let ordinal: UInt64
     let text: String
     let requestID: UUID
+    var speechEndedAt: TimeInterval?
 
     // Only split a verified final. Keep one seal, one question and one capture.
     static func segments(_ text: String) -> [String]? {
@@ -1531,6 +1532,7 @@ struct LiveSealedQuestionGate {
     private struct Window {
         let question: String
         let member: String
+        var speechEndedAt: TimeInterval?
         var interim: String?
         var final: NativeLiveCanonicalTranscriptEvent?
         var blocked: Block?
@@ -1553,6 +1555,15 @@ struct LiveSealedQuestionGate {
         return nil
     }
     private var window: Window?
+    // Optional SDK VAD observation only. It cannot open, seal or submit a question.
+    mutating func observeSpeechBoundary(ended: Bool, data: Data, now: TimeInterval) {
+        guard let w = window, w.blocked == nil else { return }
+        guard ended else { window?.speechEndedAt = nil; return }
+        guard w.speechEndedAt == nil, now.isFinite,
+              LiveContextQuestionIdentityPolicy.textBelongsToQuestion(in: data, questionID: w.question)
+        else { return }
+        window?.speechEndedAt = now
+    }
     private var seen = Set<String>()
     private(set) var current: LiveSealedQuestion?
     private var claimedRequest: UUID?
@@ -1691,8 +1702,12 @@ struct LiveSealedQuestionGate {
             guard let parts = LiveSealedQuestion.segments(event.text) else {
                 return reject(.invalidLength, ordinal: lastOrdinal)
             }
+            guard let requestID = NativeLiveCanonicalTranscriptEvent.ownerMessageID(for: w.member) else {
+                return reject(.badIdentity, ordinal: lastOrdinal)
+            }
             let request = LiveSealedQuestion(operation: operation, engine: engine, member: w.member,
-                                             ordinal: result.callbackOrdinal, text: parts.joined(), requestID: UUID())
+                                             ordinal: result.callbackOrdinal, text: parts.joined(), requestID: requestID,
+                                             speechEndedAt: w.speechEndedAt)
             current = request
             return request
         }
@@ -3605,6 +3620,8 @@ let SEEngineStart = MICControlledSDKValue(rawValue: 1001)
 let SEEngineStop = MICControlledSDKValue(rawValue: 1002)
 let SEEventASREnded = MICControlledSDKValue(rawValue: 3014)
 let SEEventASRInfo = MICControlledSDKValue(rawValue: 3012)
+let SEVadSil2Speech = MICControlledSDKValue(rawValue: 1803)
+let SEVadSpeech2Sil = MICControlledSDKValue(rawValue: 1807)
 let SEEventASRResponse = MICControlledSDKValue(rawValue: 3013)
 let SEEventChatEnded = MICControlledSDKValue(rawValue: 3016)
 let SEEventChatResponse = MICControlledSDKValue(rawValue: 3015)
@@ -6822,6 +6839,10 @@ extension DialogEngineManager {
         providerCanonicalMemoryIngressLock.lock()
         defer { providerCanonicalMemoryIngressLock.unlock() }
         let speechRequest = speechIngressID
+        if sealedQuestionGate?.engine == engineGeneration, type == SEVadSil2Speech || type == SEVadSpeech2Sil {
+            sealedQuestionGate?.observeSpeechBoundary(ended: type == SEVadSpeech2Sil, data: data,
+                                                      now: ProcessInfo.processInfo.systemUptime)
+        }
         let frozen = freezeProviderMessageAtIngressLocked(
             type: type,
             data: data,

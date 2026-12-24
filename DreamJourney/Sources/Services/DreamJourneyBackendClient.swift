@@ -4555,7 +4555,16 @@ struct EchoMemoryGrounding: Equatable {
 
 struct EchoFirstOutputClock {
     private let start: TimeInterval
-    init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { start = now }
+    private let speechEndedAt: TimeInterval?
+    init(now: TimeInterval = ProcessInfo.processInfo.systemUptime, speechEndedAt: TimeInterval? = nil) {
+        start = now
+        self.speechEndedAt = speechEndedAt
+    }
+
+    func speechEndElapsed(at now: TimeInterval) -> Int? {
+        guard let speechEndedAt, speechEndedAt >= 0, speechEndedAt <= start, now >= start else { return nil }
+        return EchoFirstOutputClock(now: speechEndedAt).elapsed(at: now)
+    }
 
     func elapsed(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int? {
         let interval = now - start
@@ -6928,16 +6937,29 @@ final class EchoDelayedReplyInboxAnswerReader {
 
 final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, PublicationVisitorAdmissionClient, PublicationVisitorInvitationListClient, PublicationVisitorReaderClient, PublicationManagementReaderClient, PublicationVersionAuditReaderClient, PublicationDraftWriterClient, PublicationGrantManagementClient, PublicationLifecycleClient, InAppMessageCenterClientPort {
     static let shared = DreamJourneyBackendClient()
-    @MainActor private var lastLiveSave: (lease: AccountLease, at: TimeInterval)?
-    @MainActor private var hasObservedLaunch = false
+    private struct EchoEntryHistory {
+        var lastLease: AccountLease?
+        var save: (lease: AccountLease, at: TimeInterval)?
 
-    @MainActor func nextEchoLaunchKind(lease: AccountLease) -> EchoVoiceLaunchKind {
-        defer { hasObservedLaunch = true; lastLiveSave = nil }
-        if let save = lastLiveSave, save.lease == lease,
-           (0...60).contains(ProcessInfo.processInfo.systemUptime - save.at) {
-            return .postSave
+        mutating func next(_ lease: AccountLease, now: TimeInterval) -> EchoVoiceLaunchKind {
+            defer { lastLease = lease; save = nil }
+            if let save, save.lease == lease, (0...60).contains(now - save.at) { return .postSave }
+            return lastLease == lease ? .reentry : .cold
         }
-        return hasObservedLaunch ? .reentry : .cold
+    }
+    @MainActor private var microphoneHistory = EchoEntryHistory()
+    @MainActor private var textHistory = EchoEntryHistory()
+
+    @MainActor func noteEchoMemorySave(lease: AccountLease, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let validation = accountLeaseRuntime.validate(lease, at: .request)
+        guard validation.allowed, !validation.sessionRotated else { return }
+        microphoneHistory.save = (lease, now)
+        textHistory.save = (lease, now)
+    }
+
+    @MainActor func nextEchoLaunchKind(lease: AccountLease, text: Bool = false,
+                                      now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> EchoVoiceLaunchKind {
+        text ? textHistory.next(lease, now: now) : microphoneHistory.next(lease, now: now)
     }
 
     struct BackendErrorContext: Equatable {
@@ -8874,7 +8896,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         }
     }
 
-    enum EchoTurnFailure: Error { case retryable, unknown, rejected }
+    enum EchoTurnFailure: Error { case retryable, missing, unknown, rejected }
 
     func requestEchoAnswer(
         userId: String,
@@ -8887,8 +8909,11 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         recentTurns: [EchoConversationTurn] = [],
         productSessionID: String? = nil,
         clientTurnID: String? = nil,
+        clientTurnSequence: Int? = nil,
+        previousTurnID: String? = nil,
         liveOwner: LiveOwnerAnswerScope? = nil,
         deliveryChannel: String? = nil,
+        textLaunchKind: EchoVoiceLaunchKind? = nil,
         replacesTurnID: String? = nil,
         retry: Bool = false,
         statusOnly: Bool = false,
@@ -8927,11 +8952,13 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 completion(.failure(ClientError.accountScopeChanged)); return
             }
             payload["deliveryChannel"] = deliveryChannel
+            payload["clientTurnSequence"] = clientTurnSequence
+            payload["previousTurnId"] = previousTurnID
             payload["replacesTurnId"] = replacesTurnID
             if retry { payload["retry"] = true }
         }
         guard let liveOwner else {
-            sendEchoAnswer(payload, lease: ownerLease, poll: statusOnly ? 1 : 0,
+            sendEchoAnswer(payload, lease: ownerLease, textLaunchKind: textLaunchKind, poll: statusOnly ? 1 : 0,
                            isCurrent: isCurrent, completion: completion)
             return
         }
@@ -9001,6 +9028,7 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
 
     private func sendEchoAnswer(
         _ payload: [String: Any], lease: AccountLease? = nil, decision: FeatureDecision? = nil,
+        textLaunchKind: EchoVoiceLaunchKind? = nil,
         poll: Int = 0, isCurrent: @escaping () -> Bool = { true },
         completion: @escaping (Result<EchoAnswer, Error>) -> Void
     ) {
@@ -9016,13 +9044,18 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                                     isCurrent: isCurrent, completion: completion)
             }
         }
+        var headers: [String: String] = [:]
+        if poll == 0, payload["deliveryChannel"] as? String == "text" {
+            headers["X-Echo-Launch-Kind"] = textLaunchKind?.rawValue
+        }
         requestJSON(
             path: poll == 0 ? "/echo/answers" : "/echo/answers/status",
             method: .post,
             payload: poll == 0 ? payload : key,
             authPolicy: .userRequired,
             applicationLease: lease,
-            featureDecision: decision
+            featureDecision: decision,
+            additionalHeaders: headers
         ) { result in
             switch result {
             case .success(let object):
@@ -9047,7 +9080,14 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 completion(.success(answer))
             case .failure(let error):
                 if tracked {
-                    if case ClientError.backendError(let status?, _) = error, (400..<500).contains(status) {
+                    if case ClientError.backendError(let status?, let context) = error, (400..<500).contains(status) {
+                        // A status read can overtake the first POST. Never resubmit automatically
+                        // or authorize regeneration of a failed answer based on a missing row.
+                        if poll > 0, status == 404, context.code == "echoTurnNotFound" {
+                            if poll < 3 { checkStatus() }
+                            else { completion(.failure(EchoTurnFailure.missing)) }
+                            return
+                        }
                         completion(.failure(error)); return
                     }
                     if let failure = error as? ClientError {
@@ -9087,7 +9127,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
 
     func reportEchoDelivery(lease: AccountLease, session: String, turn: String, answer: String?,
                             attempt: UUID? = nil, state: String, retry: Bool = true,
-                            firstOutputMs: Int? = nil, endReason: EchoPlaybackEndReason? = nil,
+                            firstOutputMs: Int? = nil, speechEndToPlaybackMs: Int? = nil,
+                            endReason: EchoPlaybackEndReason? = nil,
                             onContext: ((EchoContextSync) -> Void)? = nil,
                             completion: @escaping (Bool) -> Void = { _ in }) {
         guard accountLeaseRuntime.validate(lease, at: .request).allowed else {
@@ -9104,6 +9145,10 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         if state == "displayed" || state == "started",
            let firstOutputMs, (0...600_000).contains(firstOutputMs) {
             headers["X-Echo-First-Output-Ms"] = String(firstOutputMs)
+            if state == "started", attempt != nil, let speechEndToPlaybackMs,
+               (firstOutputMs...600_000).contains(speechEndToPlaybackMs) {
+                headers["X-Echo-Speech-End-To-Playback-Ms"] = String(speechEndToPlaybackMs)
+            }
         }
         if state == "notStarted" || state == "interrupted" {
             headers["X-Echo-End-Reason"] = endReason?.rawValue
@@ -9118,7 +9163,8 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                 if retry && (receipt == nil || sync == .unavailable) {
                     self.reportEchoDelivery(lease: lease, session: session, turn: turn, answer: answer,
                                             attempt: attempt, state: state, retry: false,
-                                            firstOutputMs: firstOutputMs, endReason: endReason,
+                                            firstOutputMs: firstOutputMs, speechEndToPlaybackMs: speechEndToPlaybackMs,
+                                            endReason: endReason,
                                             onContext: onContext, completion: completion)
                     return
                 }
@@ -10438,15 +10484,20 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
         command: OwnerTruthFormalMemoryRevisionCommand,
         completion: @escaping (Result<OwnerTruthFormalMemoryRevisionReceipt, Error>) -> Void
     ) {
+        let lease = accountLeaseRuntime.capture(forSubjectId: currentUserID)
         requestMemoryRevision(vaultID: vaultID, memoryID: memoryID, preview: false, payload: command.backendPayload) { result in
             switch result {
             case .success(let object):
                 do {
-                    completion(.success(try OwnerTruthFormalMemoryRevisionReceipt(
+                    let receipt = try OwnerTruthFormalMemoryRevisionReceipt(
                         backendJSONObject: object,
                         expectedVaultID: vaultID,
                         expectedMemoryID: memoryID
-                    )))
+                    )
+                    if let lease, lease.vaultId == vaultID.rawValue, receipt.status == "created" {
+                        DispatchQueue.main.async { self.noteEchoMemorySave(lease: lease) }
+                    }
+                    completion(.success(receipt))
                 } catch {
                     completion(.failure(error))
                 }
@@ -10643,6 +10694,10 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                         expectedCandidateID: candidateID
                     )
                 }
+            }
+            if case .success(let decision) = typedResult, decision.outcome == .created,
+               [.created, .revised].contains(decision.memoryActivation.outcome) {
+                DispatchQueue.main.async { self.noteEchoMemorySave(lease: accountLease) }
             }
             completion(OwnerTruthCandidateReviewTransportOutcome.classify(
                 typedResult,
@@ -10915,6 +10970,10 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                         expectedProposal: expectedProposal
                     )
                 }
+            }
+            if case .success(let commit) = typedResult, commit.outcome == .created,
+               commit.appliedMemoryRevision > commit.baseMemoryRevision {
+                DispatchQueue.main.async { self.noteEchoMemorySave(lease: accountLease) }
             }
             completion(OwnerTruthMemoryChangeSetGroupReviewTransportOutcome.classify(
                 typedResult,
@@ -18840,7 +18899,7 @@ extension DreamJourneyBackendClient: OwnerTruthLiveThemeClient {
             if !rejecting, case .success(let commit) = typed, commit.outcome == .created,
                commit.appliedMemoryRevision > commit.baseMemoryRevision {
                 DispatchQueue.main.async {
-                    self.lastLiveSave = (lease, ProcessInfo.processInfo.systemUptime)
+                    self.noteEchoMemorySave(lease: lease)
                 }
             }
             completion(OwnerTruthMemoryChangeSetGroupReviewTransportOutcome.classify(

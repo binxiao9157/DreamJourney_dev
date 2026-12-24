@@ -228,12 +228,13 @@ final class OwnerTruthContractsTests: XCTestCase {
 
     @MainActor
     private func ownerTurnClient(runtime: AccountLeaseRuntime, lease: AccountLease,
-                                 auth: BackendAuthSessionContract) throws -> DreamJourneyBackendClient {
+                                 auth: BackendAuthSessionContract, review: Bool = false) throws -> DreamJourneyBackendClient {
         let gate = FeatureGateService.makeQATestService(accountGeneration: { auth.sessionId },
             policy: { _, _ in FeatureGatePolicySnapshot(accessMode: .useCachedPolicy, policyVersion: "live",
                 policyRevision: 1, emergencyRevision: 0, expiresAt: Date().addingTimeInterval(300),
                 featureEnabled: true, releaseVisible: true, reason: "enabled") }, now: Date.init)
         XCTAssertTrue(gate.captureServerPolicyManagedRoute(.echoTextInput, risk: .ownerTextCore).allowed)
+        if review { XCTAssertTrue(gate.captureServerPolicyManagedRoute(.ownerTruthCandidateReview).allowed) }
         return DreamJourneyBackendClient.makeQATestClient(
             baseURL: URL(string: "https://owner-truth.qa.invalid")!, session: try makeOwnerTruthHTTPTestSession(),
             authenticatedSession: { auth }, currentUserID: { lease.subjectId }, privateAccessAllowed: { true },
@@ -241,6 +242,54 @@ final class OwnerTruthContractsTests: XCTestCase {
             freshFeatureDecision: { gate.freshServerPolicyManagedRequestDecision(for: $0) },
             featureDecisionRevalidator: { gate.revalidateServerPolicyManagedRequest($0) },
             accountLeaseRuntime: runtime)
+    }
+
+    @MainActor
+    func testEchoFormalRevisionGroupsOnlyNewServerReceipts() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth, review: true)
+        let vault = try XCTUnwrap(OwnerTruthVaultID(lease.vaultId))
+        let memory = OwnerTruthRecordID(rawValue: UUID())
+        let command = try OwnerTruthFormalMemoryRevisionCommand(expectedVersion: 1,
+            expectedContentHash: String(repeating: "a", count: 64), expectedContentSchemaVersion: "owner-truth-v2",
+            contentSchemaVersion: "owner-truth-v2", correctedContent: ["summary": .string("测试修订")],
+            secondConfirmation: true)
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        for status in ["created", "deduplicated"] {
+            let revision: [String:Any] = ["schemaVersion":"owner-truth-formal-memory-correction-v1",
+                "status":status,"memoryId":memory.rawValue.uuidString,"supersededVersionId":UUID().uuidString,
+                "replacementVersionId":UUID().uuidString,"replacementVersion":2,"contentHash":String(repeating:"b",count:64)]
+            let response = try JSONSerialization.data(withJSONObject: ["vaultId":lease.vaultId,"revision":revision])
+            OwnerTruthReviewReadyHTTPURLProtocol.install { _, loader in loader.respond(statusCode: 200, body: response) }
+            var receipt: Result<OwnerTruthFormalMemoryRevisionReceipt, Error>?
+            client.reviseOwnerTruthFormalMemory(vaultID: vault, memoryID: memory, command: command) { receipt = $0 }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { receipt != nil })
+            XCTAssertEqual(try XCTUnwrap(receipt).get().status, status)
+            let expected: EchoVoiceLaunchKind = status == "created" ? .postSave : .reentry
+            XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, text: true), expected)
+            XCTAssertEqual(client.nextEchoLaunchKind(lease: lease), expected)
+        }
+    }
+
+    @MainActor
+    func testEchoLaunchGroupingIsPerEntryAndLeaseAndExpires() throws {
+        let (runtime, lease) = try makeActiveRuntime()
+        let client = try ownerTurnClient(runtime: runtime, lease: lease,
+            auth: makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId))
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, text: true), .cold)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease), .cold)
+        client.noteEchoMemorySave(lease: lease, now: 100)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, text: true, now: 101), .postSave)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, text: true, now: 102), .reentry)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, now: 160), .postSave)
+        client.noteEchoMemorySave(lease: lease, now: 200)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: lease, text: true, now: 261), .reentry)
+        runtime.publish(session: accountSession(subjectId: "other", vaultId: "other", generation: 2, generationID: UUID()))
+        let other = try XCTUnwrap(runtime.capture(forSubjectId: "other"))
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: other, now: 201), .cold)
+        XCTAssertEqual(client.nextEchoLaunchKind(lease: other, text: true), .cold)
     }
 
     @MainActor
@@ -260,6 +309,11 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertEqual(clock.elapsed(at: 10.25), 250)
         XCTAssertNil(clock.elapsed(at: 9))
         XCTAssertNil(clock.elapsed(at: 611))
+        XCTAssertNil(clock.speechEndElapsed(at: 10.25))
+        let measured = EchoFirstOutputClock(now: 10, speechEndedAt: 9.5)
+        XCTAssertEqual(measured.elapsed(at: 10.25), 250)
+        XCTAssertEqual(measured.speechEndElapsed(at: 10.25), 750)
+        XCTAssertNil(EchoFirstOutputClock(now: 10, speechEndedAt: 11).speechEndElapsed(at: 12))
         let cases: [(Bool, EchoPlaybackEndReason?, String)] = [
             (false, .failed, "notStarted"), (false, .timeout, "notStarted"),
             (true, .stopped, "interrupted"), (true, .interrupted, "interrupted"),
@@ -268,7 +322,7 @@ final class OwnerTruthContractsTests: XCTestCase {
         for (started, reason, final) in cases {
             let delivery = EchoLiveTurnDelivery(lease: lease, session: "test", turn: UUID().uuidString,
                 answer: "id", text: "private answer", sealed: nil, citationCount: 0,
-                outputClock: EchoFirstOutputClock(), client: client)
+                outputClock: EchoFirstOutputClock(speechEndedAt: ProcessInfo.processInfo.systemUptime - 0.5), client: client)
             let count = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count
             var done = false
             delivery.onContext = { _ in done = true }
@@ -281,6 +335,12 @@ final class OwnerTruthContractsTests: XCTestCase {
             XCTAssertEqual(requests.count, started ? 2 : 1)
             if started { XCTAssertNotNil(requests.first?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms")) }
             XCTAssertNil(requests.last?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms"))
+            if started {
+                let first = try XCTUnwrap(requests.first?.value(forHTTPHeaderField: "X-Echo-First-Output-Ms").flatMap(Int.init))
+                let speech = try XCTUnwrap(requests.first?.value(forHTTPHeaderField: "X-Echo-Speech-End-To-Playback-Ms").flatMap(Int.init))
+                XCTAssertGreaterThanOrEqual(speech - first, 500)
+            }
+            XCTAssertNil(requests.last?.value(forHTTPHeaderField: "X-Echo-Speech-End-To-Playback-Ms"))
             XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "X-Echo-End-Reason"), reason?.rawValue)
             let data = try XCTUnwrap(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies.last ?? nil)
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
@@ -349,6 +409,21 @@ final class OwnerTruthContractsTests: XCTestCase {
 
     @MainActor
     func testPhaseFiveTypedResumeDoesNotResubmitOrReplaceDraftAndCancelDropsLateAnswer() throws {
+        try exerciseTypedEchoRecovery(missingStatus: false)
+    }
+
+    @MainActor
+    func testTypedMissingStatusRetriesOriginalTurnWithoutRecapture() throws {
+        try exerciseTypedEchoRecovery(missingStatus: true)
+    }
+
+    @MainActor
+    func testTypedMissingStatusThenExclusionTargetsUnconfirmedTurn() throws {
+        try exerciseTypedEchoRecovery(missingStatus: true, excludeInstead: true)
+    }
+
+    @MainActor
+    private func exerciseTypedEchoRecovery(missingStatus: Bool, excludeInstead: Bool = false) throws {
         installLiveReviewTestPolicy()
         let runtime = AccountLeaseRuntime.shared
         let owner = "typed-\(UUID().uuidString)"
@@ -368,13 +443,14 @@ final class OwnerTruthContractsTests: XCTestCase {
         let lease = try XCTUnwrap(runtime.capture(forSubjectId: owner))
         let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
         let controller = EchoViewController(textAnswerClient: client)
+        let outbox = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         controller.installVoiceLaunchBoundariesForTesting(accountLease: lease, client: client,
             permission: { _ in XCTFail("文字恢复不应请求录音权限") }, configureSDK: nil, startSDK: nil, prepareAudio: nil)
         controller.setVoiceLaunchCaptureFactoryForTesting { account, session in
             EchoLiveMemoryCaptureCoordinator(accountLease: account, client: InterviewNaturalInputClientSpy(),
-                accountLeaseRuntime: runtime, productSessionID: session!, liveTurnOutboxStore: .init(rootDirectory: root),
+                accountLeaseRuntime: runtime, productSessionID: session!, liveTurnOutboxStore: outbox,
                 naturalInputPolicyAvailable: { false }, candidateReviewPolicyAvailable: { false })
         }
         window.rootViewController = controller
@@ -384,6 +460,82 @@ final class OwnerTruthContractsTests: XCTestCase {
         let input = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? EchoComposerView }.first)
         var pending: [OwnerTruthReviewReadyHTTPURLProtocol] = []
         let reply = Data(#"{"status":"answered","answer":{"schemaVersion":"echo-answer-v1","answerId":"r","text":"已核实的回答","provider":"local"}}"#.utf8)
+        if missingStatus {
+            OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
+                switch request.url?.path {
+                case "/echo/answers":
+                    let count = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.filter { $0.url?.path == "/echo/answers" }.count
+                    if count == 1 {
+                        loader.respond(statusCode: 503, body: Data("{}".utf8))
+                    } else {
+                        loader.respond(statusCode: 200, body: reply)
+                    }
+                case "/echo/answers/status":
+                    loader.respond(statusCode: 404, body: Data(#"{"detail":{"code":"echoTurnNotFound","retryable":false}}"#.utf8))
+                case "/echo/answers/delivery":
+                    loader.respond(statusCode: 200, body: Data(#"{"state":"displayed"}"#.utf8))
+                default: XCTFail("Unexpected request")
+                }
+            }
+            let question = "我们去过哪里？"
+            _ = controller.submitEchoDraftForTesting(question)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 6) {
+                input.field.text == question && OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests
+                    .filter { $0.url?.path == "/echo/answers/status" }.count == 3
+            })
+            XCTAssertEqual(input.field.text, question)
+            func submissions() throws -> [[String: Any]] {
+                let requests = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests
+                let bodies = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies
+                return try zip(requests, bodies).compactMap { request, data in
+                    guard request.url?.path == "/echo/answers" else { return nil }
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String: Any])
+                }
+            }
+            XCTAssertEqual(try submissions().count, 1)
+            _ = controller.submitEchoDraftForTesting(excludeInstead ? "上一句别记。" : question)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) {
+                controller.redesignedPresentationForTesting.reply == "已核实的回答"
+            })
+            let requests = try submissions()
+            let recorded = OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests
+            XCTAssertEqual(recorded.filter { $0.url?.path == "/echo/answers" }.compactMap {
+                $0.value(forHTTPHeaderField: "X-Echo-Launch-Kind")
+            }, ["cold", excludeInstead ? "reentry" : "cold"])
+            XCTAssertTrue(recorded.filter { $0.url?.path != "/echo/answers" }.allSatisfy {
+                $0.value(forHTTPHeaderField: "X-Echo-Launch-Kind") == nil
+            })
+            let first = try XCTUnwrap(requests.first)
+            let session = try XCTUnwrap(first["productSessionId"] as? String)
+            let turn = try XCTUnwrap(first["clientTurnId"] as? String)
+            XCTAssertEqual(requests.count, 2)
+            if excludeInstead {
+                XCTAssertEqual(requests.last?["productSessionId"] as? String, session)
+                XCTAssertNotEqual(requests.last?["clientTurnId"] as? String, turn)
+                XCTAssertEqual(requests.last?["clientTurnSequence"] as? Int, 2)
+                XCTAssertEqual(requests.last?["previousTurnId"] as? String, turn)
+                XCTAssertEqual(try outbox.load(for: lease, productSessionID: session)?.ownerTurnCount, 2)
+                return
+            }
+            XCTAssertEqual(requests.compactMap { $0["clientTurnSequence"] as? Int }, [1, 1])
+            XCTAssertNil(first["previousTurnId"])
+            let captured = try outbox.load(for: lease, productSessionID: session)
+            XCTAssertEqual(captured?.pendingTurns.first?.messageID.rawValue.uuidString, turn)
+            XCTAssertEqual(requests.last?["clientTurnId"] as? String, turn)
+            XCTAssertEqual(requests.last?["productSessionId"] as? String, session)
+            XCTAssertNil(requests.last?["retry"], "未确认过的请求不能授权重新生成回答")
+            XCTAssertEqual(controller.redesignedPresentationForTesting.recordCount, 2)
+            XCTAssertEqual(try outbox.load(for: lease, productSessionID: session)?.ownerTurnCount, 1)
+            _ = controller.submitEchoDraftForTesting(question)
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) {
+                controller.redesignedPresentationForTesting.recordCount == 4
+            })
+            XCTAssertNotEqual(try submissions().last?["clientTurnId"] as? String, turn)
+            XCTAssertEqual(try submissions().last?["clientTurnSequence"] as? Int, 2)
+            XCTAssertEqual(try submissions().last?["previousTurnId"] as? String, turn)
+            XCTAssertEqual(try outbox.load(for: lease, productSessionID: session)?.ownerTurnCount, 2)
+            return
+        }
         OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
             switch request.url?.path {
             case "/echo/answers": DispatchQueue.main.async { pending.append(loader) }
@@ -433,9 +585,50 @@ final class OwnerTruthContractsTests: XCTestCase {
         let cancel = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
         XCTAssertEqual(cancel["state"] as? String, "cancelled")
         XCTAssertNil(cancel["answerId"])
+        let submissions = try zip(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests,
+                                  OwnerTruthReviewReadyHTTPURLProtocol.recordedRequestBodies).compactMap {
+            request, data -> [String: Any]? in
+            guard request.url?.path == "/echo/answers" else { return nil }
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String: Any])
+        }
+        XCTAssertEqual(submissions.compactMap { $0["clientTurnSequence"] as? Int }, [1, 2])
+        XCTAssertEqual(submissions.last?["previousTurnId"] as? String, submissions.first?["clientTurnId"] as? String)
+        XCTAssertEqual(cancel["clientTurnId"] as? String, submissions.last?["clientTurnId"] as? String)
         XCTAssertEqual(input.field.text, "保留草稿")
         XCTAssertEqual(controller.redesignedPresentationForTesting.recordCount, 3)
         XCTAssertTrue(controller.typedConversationOpenForTesting)
+    }
+
+    @MainActor
+    func testLiveStatusRetriesOnlyMissingTurnAndNeverReplaysRecoveredAnswer() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        for (status, code) in [(404, "echoTurnNotFound"), (404, "notFound"), (403, "echoVaultUnavailable"), (409, "echoTurnExpired")] {
+            OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
+                XCTAssertEqual(request.url?.path, "/echo/answers/status")
+                if OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count == 1 {
+                    loader.respond(statusCode: status, body: Data(#"{"detail":{"code":"\#(code)"}}"#.utf8))
+                } else {
+                    loader.respond(statusCode: 200, body: Data(#"{"status":"answered","shouldPlay":true,"answer":{"schemaVersion":"echo-answer-v1","answerId":"r","text":"回答","provider":"local"}}"#.utf8))
+                }
+            }
+            var result: Result<EchoAnswer, Error>?
+            client.requestEchoAnswer(userId: lease.subjectId, query: "原问题", personaScope: "personal",
+                digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
+                productSessionID: "scene", clientTurnID: "original", deliveryChannel: "live", statusOnly: true,
+                ownerLease: lease) { result = $0 }
+            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
+            if code == "echoTurnNotFound" {
+                XCTAssertFalse(try XCTUnwrap(result).get().shouldPlay)
+                XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count, 2)
+            } else {
+                XCTAssertThrowsError(try XCTUnwrap(result).get())
+                XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count, 1)
+            }
+        }
     }
 
     @MainActor
@@ -459,7 +652,8 @@ final class OwnerTruthContractsTests: XCTestCase {
         var result: Result<EchoAnswer, Error>?
         client.requestEchoAnswer(userId: lease.subjectId, query: "补充", personaScope: "personal",
             digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
-            productSessionID: "scene", clientTurnID: "two", deliveryChannel: "live", replacesTurnID: "one",
+            productSessionID: "scene", clientTurnID: "two", clientTurnSequence: 2, previousTurnID: "one",
+            deliveryChannel: "live", replacesTurnID: "one",
             ownerLease: lease) { result = $0 }
         XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
         let answer = try XCTUnwrap(result).get()
@@ -473,7 +667,10 @@ final class OwnerTruthContractsTests: XCTestCase {
         }
         XCTAssertEqual(bodies.count, 3)
         XCTAssertEqual(bodies.first?["replacesTurnId"] as? String, "one")
+        XCTAssertEqual(bodies.first?["previousTurnId"] as? String, "one")
+        XCTAssertEqual(bodies.first?["clientTurnSequence"] as? Int, 2)
         for body in bodies.dropFirst() {
+            XCTAssertNil(body["clientTurnSequence"]); XCTAssertNil(body["previousTurnId"])
             XCTAssertNil(body["query"]); XCTAssertNil(body["text"])
             XCTAssertEqual(body["clientTurnId"] as? String, "two")
             XCTAssertEqual(body["productSessionId"] as? String, "scene")
@@ -507,6 +704,21 @@ final class OwnerTruthContractsTests: XCTestCase {
                 "outcome": outcome, "handoff": outcome == "gap" ? "ownerInterview" : "none"]
             XCTAssertEqual(try XCTUnwrap(EchoAnswer(json: data)).signalsOwnerMemoryGap, outcome == "gap")
         }
+    }
+
+    func testOwnerTurnOrderSurvivesRetryAndTransportRestartButNotNewScene() {
+        var conversation = EchoRecentConversationBuffer()
+        let first = conversation.order(for: "typed")
+        XCTAssertEqual(first.sequence, 1)
+        XCTAssertNil(first.previousID)
+        XCTAssertEqual(conversation.order(for: "typed"), first)
+        conversation.reset(productSessionID: conversation.productSessionID)
+        let second = conversation.order(for: "live")
+        XCTAssertEqual(second.sequence, 2)
+        XCTAssertEqual(second.previousID, "typed")
+        XCTAssertEqual(conversation.order(for: "live"), second)
+        conversation.reset()
+        XCTAssertEqual(conversation.order(for: "typed"), first)
     }
 
     func testPhaseTwoSupplementAndPlaybackRequireCurrentSessionAndStart() {
@@ -1419,9 +1631,11 @@ final class OwnerTruthContractsTests: XCTestCase {
         let router = DialogProviderCanonicalIngressRouter()
         router.install(engineGeneration: engine, dialogOperationID: operation, deliver: { _,_ in })
         var gate = LiveSealedQuestionGate(operation: operation, engine: engine)
+        var sealedEvent: NativeLiveCanonicalTranscriptEvent?
         func put(_ kind: DialogProviderCanonicalIngressKind, _ fields: [String:Any]) throws -> LiveSealedQuestion? {
             let data = try JSONSerialization.data(withJSONObject: fields)
             let r = try XCTUnwrap(router.freeze(kind: kind, data: data, engineGeneration: engine))
+            if let seal = r.ownerSeal { sealedEvent = seal }
             return gate.observe(kind, data: data, result: r)
         }
         func start(_ id: String) throws {
@@ -1436,12 +1650,27 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNil(try put(.asrEnded, [:]))
         try start("q1")
         try text("谁写的",true)
+        gate.observeSpeechBoundary(ended: true, data: Data(#"{"question_id":"q1"}"#.utf8), now: 9)
+        gate.observeSpeechBoundary(ended: false, data: Data(), now: 9.25)
+        gate.observeSpeechBoundary(ended: true, data: Data(#"{"question_id":"q1"}"#.utf8), now: 9.5)
         try text("谁写的？",false)
         XCTAssertNil(gate.current)
         try text("谁写的？",false)
         let first = try XCTUnwrap(put(.asrEnded, [:]))
+        XCTAssertEqual(first.speechEndedAt,9.5)
         XCTAssertEqual(first.text,"谁写的？")
         XCTAssertEqual(first.operation,operation)
+        let (_, lease) = try makeActiveRuntime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+        let scene = operation.uuidString
+        let event = try XCTUnwrap(sealedEvent)
+        let pending = try store.upsertCanonicalTurn(event, for: lease, productSessionID: scene)
+        XCTAssertEqual(pending.pendingTurns.first?.messageID.rawValue, first.requestID)
+        let replay = try OwnerTruthInterviewLiveTurnOutboxStore(rootDirectory: root)
+            .upsertCanonicalTurn(event, for: lease, productSessionID: scene)
+        XCTAssertEqual(replay.pendingTurns.map { $0.messageID.rawValue }, [first.requestID])
         XCTAssertFalse(gate.claim(first, playback: true))
         XCTAssertTrue(gate.claim(first, playback: false))
         XCTAssertFalse(gate.claim(first, playback: false))
@@ -1450,9 +1679,12 @@ final class OwnerTruthContractsTests: XCTestCase {
         XCTAssertNil(try put(.asrEnded, [:]))
         try start("q2")
         XCTAssertEqual(gate.current, first)
+        gate.observeSpeechBoundary(ended: true, data: Data(#"{"question_id":"q1"}"#.utf8), now: 10)
+        gate.observeSpeechBoundary(ended: true, data: Data(), now: 10.5)
         try text("谁写的",true)
         try text("谁写的？",false)
         let second = try XCTUnwrap(put(.asrEnded, [:]))
+        XCTAssertNil(second.speechEndedAt)
         XCTAssertNotEqual(first.member,second.member)
         XCTAssertNotEqual(first.requestID,second.requestID)
         XCTAssertTrue(gate.claim(second, playback: false))
