@@ -653,12 +653,15 @@ final class EchoLiveTurnDelivery {
     private var terminal: String?
     private var endReason: EchoPlaybackEndReason?
     private let outputClock: EchoFirstOutputClock?
+    private let legacyServerRecorded: Bool
     private let client: DreamJourneyBackendClient
 
     init(lease: AccountLease, session: String, turn: String, answer: String,
          text: String, sealed: LiveSealedQuestion?, citationCount: Int,
+         legacyServerRecorded: Bool = false,
          outputClock: EchoFirstOutputClock? = nil, client: DreamJourneyBackendClient = .shared) {
         self.outputClock = outputClock
+        self.legacyServerRecorded = legacyServerRecorded
         self.client = client
         self.citationCount = citationCount
         self.lease = lease; self.session = session; self.turn = turn
@@ -666,7 +669,7 @@ final class EchoLiveTurnDelivery {
     }
 
     func start() {
-        guard !started, terminal == nil else { return }
+        guard !legacyServerRecorded, !started, terminal == nil else { return }
         started = true
         let now = ProcessInfo.processInfo.systemUptime
         client.reportEchoDelivery(lease: lease, session: session, turn: turn,
@@ -679,7 +682,7 @@ final class EchoLiveTurnDelivery {
     }
 
     func finish(completed: Bool, reason: EchoPlaybackEndReason? = nil) {
-        guard terminal == nil else { return }
+        guard !legacyServerRecorded, terminal == nil else { return }
         endReason = reason
         let state = !started ? "notStarted" : (completed ? "completed" : "interrupted")
         terminal = state
@@ -14858,10 +14861,12 @@ final class EchoViewController: UIViewController {
                         self.typedRetry = nil
                         self.appendTranscript(text: replyText, isUser: false)
                         self.viewModel.recordDeliveredReply(replyText, appendTranscript: false)
-                        self.textAnswerClient.reportEchoDelivery(lease: accountLease,
-                            session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed",
-                            firstOutputMs: retry?.reason == .unknown ? nil : outputClock?.elapsed(),
-                            onContext: self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken))
+                        if !answer.legacyServerRecorded {
+                            self.textAnswerClient.reportEchoDelivery(lease: accountLease,
+                                session: productSessionID, turn: clientTurnID, answer: answer.answerId, state: "displayed",
+                                firstOutputMs: retry?.reason == .unknown ? nil : outputClock?.elapsed(),
+                                onContext: self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken))
+                        }
                     }
                     self.recentEchoConversation.appendAssistantTurn(replyText)
                     self.captureLiveAssistantTurn(replyText)
@@ -15114,6 +15119,7 @@ final class EchoViewController: UIViewController {
                         let delivery = personal ? EchoLiveTurnDelivery(lease: accountLease,
                             session: productSessionID, turn: clientTurnID, answer: answer.answerId,
                             text: replyText, sealed: sealed, citationCount: answer.citationCount,
+                            legacyServerRecorded: answer.legacyServerRecorded,
                             outputClock: outputClock) : nil
                         delivery?.onContext = self.contextReceiptHandler(accountLease, productSessionID, turnID, lifecycleToken)
                         guard answer.shouldPlay else {

@@ -1947,6 +1947,10 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
                     self.confirmButton.isHidden = false
                     self.errorLabel.isHidden = true
                     UIAccessibility.post(notification: .layoutChanged, argument: self.diffCard)
+                } catch DreamJourneyBackendClient.ClientError.backendError(404, let context)
+                            where context.code == nil && context.detail == "Not Found" {
+                    self.errorLabel.text = "当前服务暂不支持变更预览，本次未保存。请在服务升级后再试。"
+                    self.errorLabel.isHidden = false
                 } catch {
                     self.errorLabel.text = "无法核对变更，记忆可能已有更新，请刷新后重试。"
                     self.errorLabel.isHidden = false
@@ -2020,6 +2024,12 @@ final class OwnerTruthFormalMemoryEditViewController: UIViewController, UITextVi
                     if let submitted { try? self.draftStore.discardReviewedLiveDraft(submitted, for: self.accountLease) }
                     self.onRevisionCommitted?()
                     self.navigationController?.popViewController(animated: true)
+                case .failure(DreamJourneyBackendClient.ClientError.backendError(409, let context))
+                    where context.code == "ownerTruthFormalMemoryPreviewRequired":
+                    self.reviewed = nil
+                    self.confirmButton.isEnabled = false
+                    self.errorLabel.text = "本次修改未保存。请升级到最新版本，在预览变更后再确认保存。"
+                    self.errorLabel.isHidden = false
                 default:
                     self.errorLabel.text = "保存结果待核实。请刷新查看，重试将使用原命令。"
                     self.errorLabel.isHidden = false

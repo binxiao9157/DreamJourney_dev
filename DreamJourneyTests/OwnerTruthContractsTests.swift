@@ -632,6 +632,89 @@ final class OwnerTruthContractsTests: XCTestCase {
     }
 
     @MainActor
+    func testEchoLegacyLiveOnlyPlaysFreshServerRecordedAnswerWithoutSendingReceipts() throws {
+        installLiveReviewTestPolicy()
+        let (runtime, lease) = try makeActiveRuntime()
+        let auth = try makeOwnerTruthHTTPTestAuthSession(userID: lease.subjectId)
+        let client = try ownerTurnClient(runtime: runtime, lease: lease, auth: auth)
+        defer { OwnerTruthReviewReadyHTTPURLProtocol.reset() }
+        let context: [String: Any] = ["schemaVersion": "owner-truth-echo-conversation-context-v1",
+            "productSessionId": "scene", "state": "ready", "source": "server", "revision": 1, "turnCount": 2]
+        let body: [String: Any] = ["schemaVersion":"echo-answer-v1", "answerId":"a", "text":"回答",
+                                   "provider":"deepseek", "conversationContext":context]
+        let response: [String: Any] = ["status": "answered", "answer": body]
+        let data = try JSONSerialization.data(withJSONObject: response)
+        OwnerTruthReviewReadyHTTPURLProtocol.install { request, loader in
+            XCTAssertEqual(request.url?.path, "/echo/answers")
+            loader.respond(statusCode: 200, body: data)
+        }
+        var result: Result<EchoAnswer, Error>?
+        client.requestEchoAnswer(userId: lease.subjectId, query: "说个故事", personaScope: "personal",
+            digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
+            productSessionID: "scene", clientTurnID: "one", clientTurnSequence: 1,
+            deliveryChannel: "live", ownerLease: lease) { result = $0 }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
+        let answer = try XCTUnwrap(result).get()
+        XCTAssertTrue(answer.shouldPlay)
+        XCTAssertTrue(answer.legacyServerRecorded)
+        let delivery = EchoLiveTurnDelivery(lease: lease, session: "scene", turn: "one", answer: answer.answerId,
+            text: answer.text, sealed: nil, citationCount: 0, legacyServerRecorded: answer.legacyServerRecorded,
+            client: client)
+        delivery.start()
+        delivery.finish(completed: true)
+        XCTAssertEqual(OwnerTruthReviewReadyHTTPURLProtocol.recordedRequests.count, 1)
+
+        func resolve(_ extra: [String: Any] = [:], channel: String = "live", poll: Bool = false,
+                     retry: Bool = false, session: String = "scene", state: String = "ready",
+                     provider: String = "deepseek") throws -> EchoAnswer {
+            var request: [String: Any] = ["deliveryChannel":channel, "productSessionId":session]
+            if retry { request["retry"] = true }
+            var summary = context
+            summary["state"] = state
+            var raw = body
+            raw["provider"] = provider
+            raw["conversationContext"] = summary
+            var message = response
+            message["answer"] = raw
+            message.merge(extra) { _, new in new }
+            var parsed = try XCTUnwrap(EchoAnswer(json: raw))
+            parsed.resolveDelivery(response: message, request: request, polling: poll)
+            return parsed
+        }
+        XCTAssertFalse(try resolve(channel: "text").shouldPlay)
+        XCTAssertFalse(try resolve(poll: true).shouldPlay)
+        XCTAssertFalse(try resolve(retry: true).shouldPlay)
+        XCTAssertFalse(try resolve(session: "other").shouldPlay)
+        XCTAssertFalse(try resolve(state: "deduplicated").shouldPlay)
+        XCTAssertFalse(try resolve(provider: "service-fallback").shouldPlay)
+        XCTAssertFalse(try resolve(provider: "unknown").shouldPlay)
+        XCTAssertTrue(try resolve(provider: "owner-truth-grounding-policy").shouldPlay)
+        XCTAssertFalse(try resolve(["delivery": "completed"]).shouldPlay)
+        XCTAssertFalse(try resolve(["shouldPlay":false]).shouldPlay)
+        XCTAssertFalse(try resolve(["shouldPlay":NSNull()]).shouldPlay)
+        XCTAssertFalse(try resolve(["shouldPlay":1]).shouldPlay)
+        XCTAssertFalse(try resolve(["shouldPlay":true], poll: true).shouldPlay)
+        XCTAssertTrue(try resolve(["shouldPlay":true]).shouldPlay)
+        XCTAssertFalse(try resolve(["shouldPlay":true]).legacyServerRecorded)
+
+        var failedBody = body
+        failedBody["provider"] = "service-fallback"
+        let failed = try JSONSerialization.data(withJSONObject: ["status": "answered", "answer": failedBody])
+        OwnerTruthReviewReadyHTTPURLProtocol.install { _, loader in
+            loader.respond(statusCode: 200, body: failed)
+        }
+        result = nil
+        client.requestEchoAnswer(userId: lease.subjectId, query: "再说一个", personaScope: "personal",
+            digitalHumanId: lease.subjectId, personaName: "本人", lifecycleMode: .sunlight,
+            productSessionID: "scene", clientTurnID: "two", clientTurnSequence: 2, previousTurnID: "one",
+            deliveryChannel: "live", ownerLease: lease) { result = $0 }
+        XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 3) { result != nil })
+        XCTAssertThrowsError(try XCTUnwrap(result).get()) {
+            XCTAssertEqual($0 as? DreamJourneyBackendClient.EchoTurnFailure, .rejected)
+        }
+    }
+
+    @MainActor
     func testPhaseTwoOwnerTurnChecksStatusWithoutReplayingAndSendsOnlyReceipt() throws {
         installLiveReviewTestPolicy()
         let (runtime, lease) = try makeActiveRuntime()

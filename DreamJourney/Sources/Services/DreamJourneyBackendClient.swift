@@ -4595,6 +4595,33 @@ enum EchoContextSync: Equatable {
 struct EchoAnswer: Equatable {
     static let schemaVersion = "echo-answer-v1"
     var shouldPlay = true
+    private(set) var legacyServerRecorded = false
+
+    mutating func resolveDelivery(response: [String: Any], request: [String: Any], polling: Bool) {
+        shouldPlay = false
+        legacyServerRecorded = false
+        guard !polling, response["status"] as? String == "answered" else { return }
+        let live = request["deliveryChannel"] as? String == "live"
+        if let flag = response["shouldPlay"] {
+            guard let value = flag as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return }
+            shouldPlay = live && value.boolValue
+            return
+        }
+        // Pre-receipt servers record the exchange before returning it. A missing
+        // flag alone is never permission to replay a recovered or duplicate answer.
+        guard response.count == 2, request["retry"] == nil,
+              ["deepseek", "memory-extractive-fallback", "owner-truth-grounding-policy",
+               "public-information-policy"].contains(provider),
+              let answer = response["answer"] as? [String: Any],
+              let context = answer["conversationContext"] as? [String: Any],
+              context["schemaVersion"] as? String == "owner-truth-echo-conversation-context-v1",
+              context["source"] as? String == "server", context["state"] as? String == "ready",
+              let session = request["productSessionId"] as? String,
+              context["productSessionId"] as? String == session,
+              (context["revision"] as? Int ?? 0) > 0, (context["turnCount"] as? Int ?? 0) > 0 else { return }
+        legacyServerRecorded = true
+        shouldPlay = live
+    }
 
     let answerId: String
     let text: String
@@ -9075,7 +9102,11 @@ final class DreamJourneyBackendClient: EchoDelayedReplyAnswerReadClient, Publica
                     return
                 }
                 if tracked {
-                    answer.shouldPlay = poll == 0 && object["shouldPlay"] as? Bool == true
+                    if poll == 0, object["shouldPlay"] == nil, answer.provider == "service-fallback" {
+                        completion(.failure(EchoTurnFailure.rejected))
+                        return
+                    }
+                    answer.resolveDelivery(response: object, request: payload, polling: poll != 0)
                 }
                 completion(.success(answer))
             case .failure(let error):
