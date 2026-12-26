@@ -12415,6 +12415,48 @@ final class OwnerTruthContractsTests: XCTestCase {
         return turns
     }
 
+    private final class CAP15NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func cap15Configuration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        return configuration
+    }
+
+    private static func cap15DirectSession() -> URLSession {
+        URLSession(configuration: cap15Configuration(), delegate: CAP15NoRedirect(), delegateQueue: nil)
+    }
+
+    private func cap15Origin(_ object: [String: Any], name: String) throws -> URL {
+        let origins = ["logical20": "http://127.0.0.1:55521", "logical65": "http://127.0.0.1:55523"]
+        guard let scene = object["longScenarioName"] as? String,
+              name == "short" || name == scene,
+              let origin = origins[scene],
+              object["baseURL"] as? String == origin,
+              let url = URL(string: origin) else {
+            throw URLError(.unsupportedURL)
+        }
+        return url
+    }
+
+    func testCAP15RejectsForeignScenarioOriginsBeforeGateConsumption() throws {
+        let good = "http://127.0.0.1:55521"
+        for bad in ["https://invalid.example", good + "@invalid.example", good + "/",
+                    good + "?next=elsewhere", "http://127.0.0.1:55523", "http://localhost:55521"] {
+            XCTAssertThrowsError(try cap15Origin(["baseURL": bad, "longScenarioName": "logical20"], name: "short"))
+        }
+        let valid = ["baseURL": good, "longScenarioName": "logical20"]
+        XCTAssertThrowsError(try cap15Origin(valid, name: "logical65"))
+        XCTAssertEqual(try cap15Origin(valid, name: "logical20").absoluteString, good)
+    }
+
     @MainActor
     private func runConfiguredCAP15BidirectionalScenario(
         name: String,
@@ -12434,10 +12476,18 @@ final class OwnerTruthContractsTests: XCTestCase {
         guard let configData else {
             throw XCTSkip("DJ_CAP15_BIDIRECTIONAL_CONFIG is not configured")
         }
+        guard environment["DJ_ISOLATED_UNIT_TEST_HOST"] == "1",
+              Bundle.main.bundleIdentifier == "com.yxj.dreamjourney.mq1226bidi",
+              Bundle.main.object(forInfoDictionaryKey: "DreamJourneyBackendBaseURL") as? String
+                == "http://127.0.0.1:59328" else {
+            throw URLError(.unsupportedURL)
+        }
         let object = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: configData)
                 as? [String: Any]
         )
+        let baseURL = try cap15Origin(object, name: name)
+        print("[CAP15Isolation] host=isolated bundle=verified api=loopback port=\(baseURL.port ?? 0)")
         if requiresShortGateReceipt {
             XCTAssertEqual(
                 object["longScenarioName"] as? String,
@@ -12446,11 +12496,10 @@ final class OwnerTruthContractsTests: XCTestCase {
             )
             try consumeCAP15ShortGate(
                 config: object,
-                baseURL: try XCTUnwrap((object["baseURL"] as? String).flatMap(URL.init(string:))),
+                baseURL: baseURL,
                 expectedStatusCode: 204
             )
         }
-        let baseURL = try XCTUnwrap((object["baseURL"] as? String).flatMap(URL.init(string:)))
         let userID = try XCTUnwrap(object["userID"] as? String)
         let vaultID = try XCTUnwrap(object["vaultID"] as? String)
         let authorityEpoch = try XCTUnwrap(object["authorityEpoch"] as? String)
@@ -12507,9 +12556,17 @@ final class OwnerTruthContractsTests: XCTestCase {
         )
         featureGate.captureServerPolicyManagedRoute(.echoTextInput, risk: .ownerTextCore)
         featureGate.captureServerPolicyManagedRoute(.ownerTruthCandidateReview)
+        let loopback = Adapter { request, _, completion in
+            guard request.url?.absoluteString.hasPrefix(baseURL.absoluteString + "/") == true else {
+                completion(.failure(URLError(.unsupportedURL)))
+                return
+            }
+            completion(.success(request))
+        }
         let backend = DreamJourneyBackendClient.makeQATestClient(
             baseURL: baseURL,
-            session: Session(configuration: .ephemeral),
+            session: Session(configuration: Self.cap15Configuration(), interceptor: loopback,
+                             redirectHandler: Redirector.doNotFollow),
             authenticatedSession: { authSession },
             currentUserID: { userID },
             privateAccessAllowed: {
@@ -12538,7 +12595,9 @@ final class OwnerTruthContractsTests: XCTestCase {
                 request.httpBody = try? JSONSerialization.data(withJSONObject: [
                     "refreshToken": captured.refreshToken,
                 ])
-                URLSession(configuration: .ephemeral).dataTask(with: request) {
+                let refresh = Self.cap15DirectSession()
+                defer { refresh.finishTasksAndInvalidate() }
+                refresh.dataTask(with: request) {
                     data, response, error in
                     let statusCode = (response as? HTTPURLResponse)?.statusCode
                     let object = data.flatMap {
@@ -12571,6 +12630,22 @@ final class OwnerTruthContractsTests: XCTestCase {
             },
             accountLeaseRuntime: runtime
         )
+
+        // Cold simulator: the first runtime adoption may publish an epoch change.
+        // Resolve it on the scenario client before attaching Echo's live observers.
+        let cold = !RecoveryRuntimePolicyStore.shared.currentPolicy.configurationValid
+        var observed: Result<BackendRuntimeConfig, Error>?
+        backend.fetchRuntimeConfig { observed = $0 }
+        guard waitForOwnerTruthHTTPUI(timeout: 10, until: { observed != nil }),
+              case .success(let snapshot)? = observed,
+              snapshot.recovery == RecoveryRuntimePolicyStore.shared.currentPolicy,
+              snapshot.recovery.configurationValid, snapshot.recovery.mode == .normal,
+              snapshot.recovery.writesAllowed, snapshot.recovery.authenticatedSessionPolicy == "preserve",
+              snapshot.recovery.authorityEpoch == lease.authorityEpoch,
+              runtime.validate(lease, at: .request).allowed else {
+            throw NSError(domain: "DreamJourneyTests.CAP15.RuntimePreflight", code: 1)
+        }
+        print("[CAP15Isolation] runtime=verified cold=\(cold) epoch=matched beforeCapture=true")
 
         try runCAP15BidirectionalScenario(
             name: name,
@@ -13181,7 +13256,7 @@ final class OwnerTruthContractsTests: XCTestCase {
             expectation["requiredCandidateFragments"] as? [String]
         )
         let forbiddenFragments = expectation["forbiddenCandidateFragments"] as? [String] ?? []
-        func loadState() throws -> OwnerTruthCandidateInboxViewState {
+        func loadItems() throws -> [OwnerTruthCandidateInboxItemViewState] {
             let controller = OwnerTruthCandidateInboxViewController(
                 accountLease: lease,
                 client: backend,
@@ -13196,23 +13271,74 @@ final class OwnerTruthContractsTests: XCTestCase {
             )
             var rendered: OwnerTruthCandidateInboxViewState?
             controller.onViewStateRendered = { state in
-                if state.phase == .ready || state.phase == .empty { rendered = state }
+                switch state.phase {
+                case .ready, .empty, .failed, .unavailable: rendered = state
+                default: break
+                }
             }
             let window = UIWindow(frame: UIScreen.main.bounds)
             window.rootViewController = controller
             window.makeKeyAndVisible()
-            controller.loadViewIfNeeded()
-            XCTAssertTrue(waitForOwnerTruthHTTPUI(timeout: 20) { rendered != nil })
-            return try XCTUnwrap(rendered)
-        }
-        func validate(_ state: OwnerTruthCandidateInboxViewState) throws {
-            guard state.items.count == expectedCount else {
-                throw NSError(domain: "DreamJourneyTests.CAP15CandidateCount", code: state.items.count)
+            defer {
+                controller.onViewStateRendered = nil
+                window.isHidden = true
+                window.rootViewController = nil
             }
-            let renderedText = state.items.map(\.primaryValue).joined(separator: "\n")
+            controller.loadViewIfNeeded()
+            let table = try XCTUnwrap(findView(in: controller.view,
+                accessibilityIdentifier: "owner-truth-candidate-inbox-list") as? UITableView)
+            let deadline = ProcessInfo.processInfo.systemUptime + 20
+            var items: [OwnerTruthCandidateInboxItemViewState] = []
+            var traces = Set<String>()
+            var pageCounts: [Int] = []
+            // Use the real footer and the original time budget, never an enlarged GET.
+            while true {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0, waitForOwnerTruthHTTPUI(timeout: remaining, until: { rendered != nil }),
+                      let state = rendered, state.phase == .ready || state.phase == .empty,
+                      let read = state.readContext, let page = read.page,
+                      page.sourceID == sourceID, page.after == items.last?.id,
+                      traces.insert(read.traceID).inserted,
+                      table.numberOfRows(inSection: 0) == state.items.count,
+                      state.items.count <= 10 else {
+                    throw NSError(domain: "DreamJourneyTests.CAP15PageContext", code: pageCounts.count)
+                }
+                pageCounts.append(state.items.count)
+                items += state.items
+                let ids = items.map(\.id)
+                guard items.count <= expectedCount, Set(ids).count == items.count,
+                      ids.map({ $0.rawValue.uuidString }) == ids.map({ $0.rawValue.uuidString }).sorted() else {
+                    throw NSError(domain: "DreamJourneyTests.CAP15PageOrder", code: items.count)
+                }
+                guard let footer = table.tableFooterView else {
+                    XCTAssertEqual(pageCounts.count, 1)
+                    break
+                }
+                let next = try XCTUnwrap(stage3Button(footer, title: "下一页"))
+                let previous = try XCTUnwrap(stage3Button(footer, title: "上一页"))
+                XCTAssertEqual(previous.isEnabled, page.after != nil)
+                guard next.isEnabled else { break }
+                guard !state.items.isEmpty, items.count < expectedCount else {
+                    throw NSError(domain: "DreamJourneyTests.CAP15UnexpectedPage", code: items.count)
+                }
+                table.scrollRectToVisible(footer.frame, animated: false)
+                table.layoutIfNeeded()
+                XCTAssertFalse(next.isHidden)
+                XCTAssertTrue(next.window === window)
+                rendered = nil
+                next.sendActions(for: .touchUpInside)
+            }
+            print("CAP15 inbox \(name) pages=\(pageCounts) distinctReads=\(traces.count)")
+            return items
+        }
+        func validate(_ items: [OwnerTruthCandidateInboxItemViewState]) throws {
+            guard items.count == expectedCount else {
+                throw NSError(domain: "DreamJourneyTests.CAP15CandidateCount", code: items.count)
+            }
+            let renderedText = items.map(\.primaryValue).joined(separator: "\n")
             guard requiredFragments.allSatisfy(renderedText.contains),
                   forbiddenFragments.allSatisfy({ !renderedText.contains($0) }),
-                  state.items.allSatisfy({
+                  items.allSatisfy({
                       !$0.primaryValue.isEmpty
                           && !$0.proposalPreview.isEmpty
                           && $0.evidenceCount > 0
@@ -13221,7 +13347,8 @@ final class OwnerTruthContractsTests: XCTestCase {
                 throw NSError(domain: "DreamJourneyTests.CAP15CandidateBody", code: 1)
             }
         }
-        try validate(loadState())
+        let original = try loadItems()
+        try validate(original)
         _ = try cap15ControlRequest(
             baseURL: baseURL,
             path: "/__cap15/scenarios/\(name)/candidate-visibility",
@@ -13232,7 +13359,14 @@ final class OwnerTruthContractsTests: XCTestCase {
             ],
             expectedStatusCode: 204
         )
-        XCTAssertThrowsError(try validate(loadState()))
+        // The fixture hides the first row of each HTTP page, not an arbitrary error.
+        let hidden = try loadItems()
+        XCTAssertEqual(hidden.map(\.id), original.enumerated().compactMap { index, item in
+            index.isMultiple(of: 10) ? nil : item.id
+        })
+        XCTAssertThrowsError(try validate(hidden)) { error in
+            XCTAssertEqual((error as NSError).domain, "DreamJourneyTests.CAP15CandidateCount")
+        }
         _ = try cap15ControlRequest(
             baseURL: baseURL,
             path: "/__cap15/scenarios/\(name)/candidate-visibility",
@@ -13240,7 +13374,10 @@ final class OwnerTruthContractsTests: XCTestCase {
             payload: ["hidden": false],
             expectedStatusCode: 204
         )
-        try validate(loadState())
+        let restored = try loadItems()
+        try validate(restored)
+        XCTAssertEqual(restored.map(\.id), original.map(\.id))
+        XCTAssertEqual(restored.map(\.candidateContentHash), original.map(\.candidateContentHash))
         _ = try cap15ControlRequest(
             baseURL: baseURL,
             path: "/__cap15/scenarios/\(name)/client-validation-complete",
@@ -13288,7 +13425,9 @@ final class OwnerTruthContractsTests: XCTestCase {
         var responseData = Data()
         var responseError: Error?
         var completed = false
-        URLSession(configuration: .ephemeral).dataTask(with: request) { data, response, error in
+        let session = path.hasPrefix("/__cap15/") ? Self.cap15DirectSession() : URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        session.dataTask(with: request) { data, response, error in
             responseStatus = (response as? HTTPURLResponse)?.statusCode
             responseData = data ?? Data()
             responseError = error
